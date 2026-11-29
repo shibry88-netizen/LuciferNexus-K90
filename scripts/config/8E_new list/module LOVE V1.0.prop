@@ -1,0 +1,17 @@
+【核心布局 2+6 Oryon (骁龙8至尊版 SM8750)】
+  0-5  = 6× Oryon Performance (同频同构, 3.53GHz)
+  6-7  = 2× Oryon Prime      (4.32GHz, 高压域 -> 仅帧关键线程)
+  prime = 自动映射到 Prime 簇实际核号 (引擎启动时按 max_freq 检测)
+
+【绑定分层 (8E 专享, 不兼容 Gen3)】
+  关键线程 (UnityMain/RHI/GameThread/Thread-??/MainThread-UE) -> prime (6-7)
+  渲染/Worker/音频 (UnityGfx*/RenderThread/*Thread/*Worker*/Audio) -> 4-5
+  游戏兜底 -> 0-5  (轻线程回 Performance, Prime 可睡眠)
+  日常App主进程 -> 0-3 (4-5/6-7 整簇睡死, 省电)
+  全局下沉 (binder/GC/Background) -> 0-3  (系统杂噪音不抢游戏预算)
+
+【省电原理】绑定本身管'哪几个核醒着'; 排除的核进入深度睡眠 = 漏电下降.
+  日常App锁 0-3 -> Prime(6-7) 与中段(4-5) 睡死; 游戏时才唤醒.
+
+【写法】线程名=CPU范围 ; 包名{线程名}=CPU范围 ; prime 表示 Prime 簇
+【匹配】精确规则在前, 通配在后 (首匹配生效), 与 ALKipt 一致.

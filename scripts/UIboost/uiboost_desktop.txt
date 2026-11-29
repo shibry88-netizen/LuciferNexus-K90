@@ -1,0 +1,10 @@
+# UI 流畅度优化 (UIboots) - 需要提升优先级的桌面包名
+# 每行一个包名，# 开头为注释，留空则使用内置默认列表
+com.miui.home
+com.mi.android.globallauncher
+com.android.launcher3
+com.google.android.apps.nexuslauncher
+com.oppo.launcher
+com.sec.android.app.launcher
+com.huawei.android.launcher
+com.meizu.flyme.launcher

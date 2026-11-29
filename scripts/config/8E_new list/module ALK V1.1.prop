@@ -1,0 +1,43 @@
+核心布局:
+  0-3 = Oryon-M 效率核心 (4核)
+  4-5 = Oryon-M 中核 (2核)
+  6-7 = Oryon-P 性能核心 (2核)
+
+【语义核心】
+  e-core   = 能效小核 (CPU 0-3)
+  p-core   = 性能中核 (CPU 4-5)
+  hp-core  = 高性能大核 (CPU 6-7)
+  all-core = 所有核心 (CPU 0-7)
+  语义核心可与范围核心随意混用, 例如:
+    RenderThread=e-core,6-7
+
+【调度策略】
+  系统进程    : 显示合成/输入/系统服务 (线程级分配)
+  小米应用    : MIUI/HyperOS 核心组件线程级分配
+  日常应用    : 渲染 p-core, 后台/Binder e-core, 兜底 e-core,p-core
+  游戏 (Unity): UnityMain=hp-core, 渲染/工作 p-core, 兜底 p-core
+  游戏 (UE)   : GameThread/RHI=hp-core, 渲染/任务图 p-core, 兜底 p-core
+  后台推送    : e-core (省电)
+  兜底规则    : * = e-core,p-core
+
+版本: ALK V1.1
+基于 8Gen3 ALK V1.9 语义核心版适配 骁龙8 Elite (SM8750)
+
+更新内容:
+  [语义核心] 引入 e-core/p-core/hp-core/all-core 语义核心,
+             与范围核心随意混用, 跨机型可移植
+  [架构适配] 针对 2+6 Oryon 架构重映射 8Gen3 数字掩码:
+             7(超大核) → 6-7
+             5-6(大核) → 4-5
+             4,7(中核+超大核) → 4-5,6-7
+             4(中核) → 4-5
+  [系统进程] surfaceflinger/system_server 等线程级分配 (继承 V1.9)
+  [小米应用] home/camera/gallery/systemui 等组件线程级分配 (继承 V1.9)
+  [游戏优化] 主线程绑超大核 hp-core, 渲染/工作绑 p-core
+  [兜底规则] 未匹配统一 e-core,p-core
+
+能效优化:
+  - 语义核心自动映射最优簇, 超大核仅用于游戏主线程
+  - 能效核(e-core)处理后台任务/Binder, 降低功耗
+  - 中核(p-core)承载渲染/工作线程
+  - 块结构减少重复匹配, ALKipt 解析更快

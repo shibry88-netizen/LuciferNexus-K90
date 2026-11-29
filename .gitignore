@@ -1,0 +1,17 @@
+log/
+ebpf/
+ebpf_state
+*.pid
+scripts/feature_state.conf
+scripts/scene/scene_mode.conf
+scripts/scene/.active_scene_config
+.thermal_profile_applied
+.orig_props
+.fps_spoof_on
+bypass_active
+bypass_auto
+mvt_wall_hit
+mvt_wall_bypass
+*.bak
+__pycache__/
+.DS_Store

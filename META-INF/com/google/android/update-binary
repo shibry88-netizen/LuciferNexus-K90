@@ -1,0 +1,58 @@
+#!/sbin/sh
+
+#################
+# Initialization
+#################
+
+umask 022
+
+ui_print() { echo "$1"; }
+
+require_new_magisk() {
+  ui_print "*******************************"
+  ui_print " Please install Magisk v20.4+! "
+  ui_print "*******************************"
+  exit 1
+}
+
+#########################
+# Load util_functions.sh
+#########################
+
+OUTFD=$2
+ZIPFILE=$3
+
+mount /data 2>/dev/null
+
+# KernelSU / APatch 兼容
+if [ -f /data/adb/ksud ]; then
+  KSU=true
+elif [ -f /data/adb/ap/ksud ]; then
+  KSU=true
+else
+  KSU=false
+fi
+
+if [ "$KSU" = "true" ]; then
+  # KernelSU / APatch 环境：直接调用自带的 module_installer
+  if [ -f /data/adb/ksu/bin/ksud ]; then
+    KSUD=/data/adb/ksu/bin/ksud
+  elif [ -f /data/adb/ksud ]; then
+    KSUD=/data/adb/ksud
+  elif [ -f /data/adb/ap/ksud ]; then
+    KSUD=/data/adb/ap/ksud
+  fi
+
+  if [ -n "$KSUD" ]; then
+    "$KSUD" module install "$ZIPFILE"
+    exit $?
+  fi
+fi
+
+# Magisk 环境
+[ -f /data/adb/magisk/util_functions.sh ] || require_new_magisk
+. /data/adb/magisk/util_functions.sh
+[ $MAGISK_VER_CODE -lt 20400 ] && require_new_magisk
+
+install_module
+exit 0

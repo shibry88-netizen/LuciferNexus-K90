@@ -1,0 +1,8 @@
+{
+  "version": 2,
+  "title": "LuciferNexus",
+  "description": "红米 K90 · 骁龙 8 Elite 调度与性能管理面板",
+  "author": "LuciferNexus",
+  "icon": "icon.png",
+  "minApi": 26
+}

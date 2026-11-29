@@ -1,0 +1,26 @@
+detect_system_type() {
+    local IS_COLOROS=false
+    if [ -n "$(getprop ro.oplus.version 2>/dev/null)" ] || [ -n "$(getprop ro.oppo.version 2>/dev/null)" ] || [ -n "$(getprop ro.oxygen.version 2>/dev/null)" ] || [ -n "$(getprop ro.vendor.oplus.version 2>/dev/null)" ] || [ -d "/system/system_ext/oplus-rom" ]; then
+        IS_COLOROS=true
+    fi
+    local IS_HYPEROS=false
+    if [ "$IS_COLOROS" = "false" ]; then
+        if [ -n "$(getprop ro.miui.ui.version.name 2>/dev/null)" ] || [ -n "$(getprop ro.build.version.hyperos 2>/dev/null)" ] || [ -f "/system/etc/device_features/hyperos.xml" ]; then
+            IS_HYPEROS=true
+        fi
+    fi
+    if [ "$IS_COLOROS" = "true" ]; then
+        echo "ColorOS"
+    elif [ "$IS_HYPEROS" = "true" ]; then
+        echo "HyperOS"
+    else
+        echo "通用系统"
+    fi
+}
+
+ui_print "  [>] 正在扫描硬件与系统环境..."
+SYSTEM_TYPE=$(detect_system_type)
+CPU_MODEL=$(getprop ro.soc.model)
+[ -z "$CPU_MODEL" ] && CPU_MODEL=$(getprop ro.board.platform)
+ui_print "  [!] 系统识别: $SYSTEM_TYPE"
+ui_print "  [!] 处理器  : $CPU_MODEL"

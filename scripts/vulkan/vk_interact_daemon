@@ -1,0 +1,25 @@
+keytest() {
+  ui_print "  [>>] $1"
+  ui_print "  [+] 音量+ : 开启"
+  ui_print "  [-] 音量- : 关闭"
+  ui_print ""
+  local _timeout=${2:-10} _start=$(date +%s)
+  while true; do
+    [ $(($(date +%s) - _start)) -ge $_timeout ] && { ui_print "  [!] 等待超时，已自动跳过"; return 1; }
+    local _event=$(getevent -lqc 1 2>/dev/null | {
+      while read -r line; do
+        case "$line" in
+          *KEY_VOLUMEDOWN*DOWN*) echo "2" && break ;;
+          *KEY_VOLUMEUP*DOWN*) echo "1" && break ;;
+        esac
+      done
+    })
+    if [ -n "$_event" ]; then
+      case "$_event" in
+        1) ui_print "  [OK] 已选择: 音量+"; return 0 ;;
+        2) ui_print "  [OK] 已选择: 音量-"; return 1 ;;
+      esac
+    fi
+    usleep 50000
+  done
+}

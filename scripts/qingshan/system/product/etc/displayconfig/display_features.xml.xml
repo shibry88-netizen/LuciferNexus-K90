@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:xliff="urn:oasis:names:tc:xliff:document:1.2">
+    <!-- 蓝光波形绘图开关 -->
+    <bool name="support_blue_light_waveform">true</bool>
+    <!-- 应用专属护眼白名单 -->
+    <bool name="support_app_eyecare_scope">true</bool>
+    <!-- 光谱数据读取权限 -->
+    <bool name="support_display_spectrum_data">true</bool>
+</resources>

@@ -1,0 +1,12 @@
+{
+  "version": "LOVE LP by ALK 8E",
+  "author": "SCENE9",
+  "projectUrl": "http://vtools.omarea.com/",
+  "features": {
+    "strict": true,
+    "pedestal": true,
+    "reboot": false,
+    "fas": false,
+    "limiter": false
+  }
+}

@@ -1,0 +1,1213 @@
+/* ══════════════════════════════════════════════════════════
+   LuciferNexus v3 — 界面逻辑
+   所有 shell 逻辑集中在 scripts/ui/ctl.sh，
+   此处只发短命令，避免 WebUI 桥截断长命令 / heredoc。
+   ══════════════════════════════════════════════════════════ */
+(function () {
+  'use strict';
+
+  var MODDIR = '/data/adb/modules/LuciferNexus';
+  var CTL = 'sh "' + MODDIR + '/scripts/ui/ctl.sh"';
+  var LS_THEME = 'lnx.theme.v3';
+  var LS_RATE = 'lnx.rate.v3';
+
+  function $(id) { return document.getElementById(id); }
+  function qsa(sel, root) { return Array.prototype.slice.call((root || document).querySelectorAll(sel)); }
+  function setText(el, v) { if (el && v !== undefined && v !== null) el.textContent = v; }
+
+  var toastTimer = null;
+  function toast(msg) {
+    var t = $('toast');
+    if (!t) return;
+    t.textContent = msg;
+    t.classList.add('is-show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { t.classList.remove('is-show'); }, 2400);
+  }
+
+  function fmtUptime(sec) {
+    sec = Math.max(0, Math.floor(sec || 0));
+    if (!sec) return '--';
+    var d = Math.floor(sec / 86400);
+    var h = Math.floor((sec % 86400) / 3600);
+    var m = Math.floor((sec % 3600) / 60);
+    var s = sec % 60;
+    if (d > 0) return d + ' 天 ' + h + ' 时';
+    if (h > 0) return h + ' 时 ' + m + ' 分';
+    if (m > 0) return m + ' 分';
+    return s + ' 秒';
+  }
+
+  function num(v, fallback) {
+    var n = parseFloat(v);
+    return isFinite(n) ? n : (fallback === undefined ? 0 : fallback);
+  }
+
+  /* ─────────── shell 执行桥 ─────────── */
+  // KernelSU / Magisk WebUI 的桥对命令长度与 heredoc 敏感，
+  // 因此这里只发送极短的单行命令（< 120 字符）。
+  var _queue = [];
+  var _running = 0;
+  var _MAX_CONC = 2;      // 桥多为串行，2 足够且不互相阻塞
+  var _seq = 0;
+  var EXEC_TIMEOUT = 12000;
+
+  function rawExec(cmd) {
+    return new Promise(function (resolve) {
+      var settled = false;
+      var timer = setTimeout(function () { done(124, '', 'timeout'); }, EXEC_TIMEOUT);
+
+      function done(code, out, err) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve({ code: code || 0, out: out || '', err: err || '' });
+      }
+
+      try {
+        // KernelSU 新版 webui 桥
+        if (window.webui && typeof window.webui.exec === 'function') {
+          window.webui.exec(cmd, function (c, o, e) { done(c, o, e); });
+          return;
+        }
+        // KernelSU ksu 桥
+        if (typeof ksu !== 'undefined' && ksu && typeof ksu.exec === 'function') {
+          var cb = 'lnxcb' + (++_seq);
+          window[cb] = function (errno, stdout, stderr) {
+            delete window[cb];
+            done(errno, stdout, stderr);
+          };
+          try {
+            var ret = ksu.exec(cmd, '{}', cb);
+            // 少数实现同步返回结果而不触发回调
+            if (typeof ret === 'string') done(0, ret, '');
+            else if (ret && ret.then) {
+              ret.then(function (x) { done(x && x.errno, x && x.stdout, x && x.stderr); });
+            }
+          } catch (e1) {
+            // 不支持三参数签名 → 退回同步取值
+            try {
+              var r = ksu.exec(cmd);
+              if (typeof r === 'string') { done(0, r, ''); return; }
+              if (r && typeof r === 'object') { done(r.errno, r.stdout, r.stderr); return; }
+            } catch (e2) { /* 交给超时 */ }
+          }
+          return;
+        }
+        // Magisk su 桥
+        if (typeof su !== 'undefined' && su && typeof su.exec === 'function') {
+          su.exec(cmd, function (o, e) { e ? done(1, '', e) : done(0, o, ''); });
+          return;
+        }
+        // 浏览器预览兜底
+        fetch('/api/exec', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ cmd: cmd })
+        }).then(function (r) { return r.text(); })
+          .then(function (t) { done(0, t, ''); })
+          .catch(function () { done(1, '', 'no-bridge'); });
+      } catch (err) {
+        done(1, '', String(err));
+      }
+    });
+  }
+
+  function pump() {
+    while (_running < _MAX_CONC && _queue.length) {
+      var task = _queue.shift();
+      _running++;
+      (function (t) {
+        rawExec(t.cmd).then(function (res) {
+          _running--;
+          t.resolve(res);
+          pump();
+        });
+      })(task);
+    }
+  }
+
+  function exec(cmd, urgent) {
+    return new Promise(function (resolve) {
+      var task = { cmd: cmd, resolve: resolve };
+      if (urgent) _queue.unshift(task); else _queue.push(task);
+      pump();
+    });
+  }
+
+  // 调用 ctl.sh
+  function ctl(args, urgent) {
+    return exec(CTL + ' ' + args, urgent);
+  }
+
+  /* ─────────── 解析 KEY:VALUE ─────────── */
+  function parseKV(out) {
+    var map = { __cpus: [] };
+    (out || '').split('\n').forEach(function (line) {
+      line = line.replace(/\r$/, '');
+      var i = line.indexOf(':');
+      if (i <= 0) return;
+      var k = line.slice(0, i).toUpperCase();
+      var v = line.slice(i + 1);
+      if (k === 'CPU') {
+        var s = v.split(':');
+        map.__cpus.push({ idx: num(s[0]), cur: num(s[1]), max: num(s[2]) });
+        return;
+      }
+      if (map[k] === undefined) map[k] = v;
+    });
+    return map;
+  }
+
+  /* ─────────── 主题 ─────────── */
+  var mql = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+
+  function resolveTheme(mode) {
+    if (mode === 'auto') return (mql && mql.matches) ? 'dark' : 'light';
+    return mode === 'dark' ? 'dark' : 'light';
+  }
+
+  function applyTheme(mode) {
+    var real = resolveTheme(mode);
+    document.documentElement.setAttribute('data-theme', real);
+    var meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute('content', real === 'dark' ? '#0A0D13' : '#F1F3F6');
+    var btn = $('theme-btn');
+    if (btn) {
+      btn.innerHTML = real === 'dark'
+        ? '<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M20.5 14.2A8.6 8.6 0 1 1 9.8 3.5a7 7 0 0 0 10.7 10.7Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>'
+        : '<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="4.2" stroke="currentColor" stroke-width="1.6"/><path d="M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6l1.4 1.4M17 17l1.4 1.4M18.4 5.6 17 7M7 17l-1.4 1.4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>';
+    }
+    qsa('#theme-seg button').forEach(function (b) {
+      b.classList.toggle('is-active', b.getAttribute('data-theme-set') === mode);
+    });
+    try { localStorage.setItem(LS_THEME, mode); } catch (e) {}
+  }
+
+  function loadTheme() {
+    var mode = 'light';
+    try { mode = localStorage.getItem(LS_THEME) || 'light'; } catch (e) {}
+    if (mode !== 'light' && mode !== 'dark' && mode !== 'auto') mode = 'light';
+    applyTheme(mode);
+    return mode;
+  }
+
+  /* ─────────── 状态 ─────────── */
+  var state = {
+    page: 'home',
+    pid: '',
+    uptimeBase: 0,
+    uptimeAt: 0,
+    rate: 3000,
+    features: {},
+    logCat: '',
+    detailId: '',
+    bridge: 'unknown',   // unknown | ok | fail
+    busy: false
+  };
+
+  var PAGE_LOADERS = {
+    home: refreshHome,
+    power: refreshPower,
+    features: loadFeatures,
+    logs: refreshLog,
+    settings: function () { loadPaths(); },
+    detail: loadDetail
+  };
+
+  /* ─────────── 配置路径 ─────────── */
+  function loadPaths() {
+    var el = $('conf-path');
+    if (!el) return Promise.resolve();
+    return ctl('paths').then(function (r) {
+      var map = {};
+      (r.out || '').split('\n').forEach(function (l) {
+        var i = l.indexOf(':');
+        if (i > 0) map[l.slice(0, i).trim()] = l.slice(i + 1).trim();
+      });
+      if (map.DATA) el.textContent = map.DATA + '/config';
+    });
+  }
+
+  function go(page) {
+    state.page = page;
+    qsa('.page').forEach(function (p) {
+      p.classList.toggle('is-active', p.getAttribute('data-page') === page);
+    });
+    qsa('.dock-item').forEach(function (b) {
+      b.classList.toggle('is-active', b.getAttribute('data-nav') === page);
+    });
+    var loader = PAGE_LOADERS[page];
+    if (loader) loader();
+    var vp = $('viewport');
+    if (vp) vp.scrollTop = 0;
+  }
+
+  /* ─────────── 概览 ─────────── */
+  function renderCpu(map) {
+    var box = $('cpu-list');
+    if (!box) return;
+    var list = (map.__cpus || []).slice().sort(function (a, b) { return a.idx - b.idx; });
+    if (!list.length) {
+      if (!box.querySelector('.cpu-empty')) box.innerHTML = '<div class="cpu-empty">暂无频率数据</div>';
+      return;
+    }
+    if (box.querySelectorAll('.cpu-row').length !== list.length) {
+      var html = '';
+      for (var k = 0; k < list.length; k++) {
+        html += '<div class="cpu-row">' +
+                  '<span class="cpu-name">C' + k + '</span>' +
+                  '<div class="cpu-track"><div class="cpu-bar" style="transform:scaleX(0)"></div></div>' +
+                  '<span class="cpu-freq">--</span>' +
+                '</div>';
+      }
+      box.innerHTML = html;
+    }
+    var rows = box.querySelectorAll('.cpu-row');
+    for (var j = 0; j < list.length && j < rows.length; j++) {
+      var ratio = list[j].max > 0 ? Math.min(1, list[j].cur / list[j].max) : 0;
+      var bar = rows[j].querySelector('.cpu-bar');
+      var freq = rows[j].querySelector('.cpu-freq');
+      if (bar) bar.style.transform = 'scaleX(' + ratio.toFixed(3) + ')';
+      if (freq) freq.textContent = list[j].cur > 0 ? (list[j].cur / 1000000).toFixed(2) + ' GHz' : '休眠';
+    }
+  }
+
+  function coreCount(present) {
+    if (!present) return '';
+    var m = present.match(/^(\d+)-(\d+)$/);
+    if (m) return (parseInt(m[2], 10) - parseInt(m[1], 10) + 1) + ' 核';
+    return present.split(',').length + ' 核';
+  }
+
+  function setEnginePill(ok, label) {
+    var pill = $('engine-pill');
+    if (pill) {
+      pill.setAttribute('data-state', ok ? 'on' : 'off');
+      setText($('engine-pill-text'), label);
+    }
+  }
+
+  function refreshHome() {
+    if (state.busy) return;
+    state.busy = true;
+    return ctl('status').then(function (r) {
+      state.busy = false;
+      var out = r.out || '';
+      if (!out.trim()) {
+        // 无输出：若自检已判定桥不可用才提示，否则静默等待（桥注入可能有延迟）
+        if (state.bridge === 'fail') {
+          setEnginePill(false, '未连接');
+          setText($('hero-state'), '未连接到模块');
+          setText($('hero-note'), 'WebUI 未能读取模块状态，请在设置页运行自检');
+        }
+        return;
+      }
+      state.bridge = 'ok';
+
+      var m = parseKV(out);
+      var running = /^\d+$/.test((m.PID || '').trim());
+      state.pid = running ? m.PID.trim() : '';
+      state.uptimeBase = running ? num(m.UP) : 0;
+      state.uptimeAt = Date.now();
+
+      var hero = $('hero-card');
+      if (hero) hero.setAttribute('data-state', running ? 'on' : 'off');
+      setEnginePill(true, running ? '运行中' : '未运行');
+      setText($('hero-state'), running ? '引擎已就绪' : '引擎未运行');
+      setText($('hero-note'), running
+        ? '线程亲和性与优先级策略持续生效'
+        : '点击下方按钮启动调度引擎');
+      setText($('m-pid'), running ? state.pid : '--');
+      setText($('m-uptime'), running ? fmtUptime(state.uptimeBase) : '--');
+      var eb = (m.EBPF || '0:0').split(':');
+      var ebAvail = num(eb[0]) === 1, ebOn = num(eb[1]) === 1;
+      setText($('m-ebpf'), ebAvail ? (ebOn ? '已加载' : '待命') : '未启用');
+
+      var btn = $('btn-toggle-engine');
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = running ? '停用引擎' : '启动引擎';
+        btn.classList.toggle('is-danger', running);
+      }
+
+      var dev = m.MARKET || m.MODEL || m.BRAND || '--';
+      setText($('i-device'), dev);
+      setText($('i-soc'), m.SOC || '--');
+      setText($('i-arch'), m.ABI || '--');
+      setText($('i-cores'), coreCount(m.PRESENT) || '--');
+      setText($('brand-sub'), (m.SOC ? m.SOC + ' · ' : '') + '调度核心');
+      setText($('about-device'), dev);
+
+      renderCpu(m);
+    }, function () {
+      state.busy = false;
+    });
+  }
+
+  // 运行时长本地递增，避免频繁请求
+  setInterval(function () {
+    if (state.page !== 'home' || !state.uptimeBase) return;
+    var elapsed = (Date.now() - state.uptimeAt) / 1000;
+    setText($('m-uptime'), fmtUptime(state.uptimeBase + elapsed));
+  }, 1000);
+
+  /* ─────────── 启停 ─────────── */
+  function toggleEngine() {
+    var btn = $('btn-toggle-engine');
+    var running = !!state.pid;
+    if (btn) { btn.disabled = true; btn.textContent = running ? '停用中…' : '启动中…'; }
+    var act = running ? 'stop' : 'start';
+    ctl(act, true).then(function (r) {
+      var out = (r.out || '').trim();
+      if (/^OK/.test(out)) {
+        toast(running ? '引擎已停用' : '引擎已启动');
+      } else {
+        toast(out.replace(/^ERR:/, '') || '操作无响应');
+      }
+      setTimeout(refreshHome, 700);
+    });
+  }
+
+  /* ─────────── 充电页 ─────────── */
+  function refreshPower() {
+    return ctl('batt').then(function (r) {
+      var m = parseKV(r.out || '');
+      if (!r.out) return;
+
+      var status = (m.S || '').trim();
+      var level = num(m.L, -1);
+      var cur = Math.abs(num(m.C));
+      var vol = num(m.V);
+      var temp = num(m.T);
+      var full = num(m.F);
+
+      // 单位归一：µA/µV 与 mA/mV 混用
+      var curA = cur > 100000 ? cur / 1e6 : (cur > 0 ? cur / 1000 : 0);
+      var volV = vol > 100000 ? vol / 1e6 : (vol > 1000 ? vol / 1000 : vol);
+      var tempC = temp > 200 ? temp / 10 : temp;
+      var watt = curA * volV;
+
+      var charging = (status === 'Charging' || status === 'Full');
+      var connected = !!status && status !== 'Discharging' && status !== 'Unknown';
+
+      var pct = level >= 0 ? Math.min(100, level) : 0;
+      setText($('bat-pct'), level >= 0 ? String(Math.round(pct)) : '--');
+      var ring = $('ring-fill');
+      if (ring) {
+        var C = 2 * Math.PI * 54;
+        ring.style.strokeDashoffset = String(C * (1 - pct / 100));
+      }
+      var barFill = $('bat-bar-fill');
+      if (barFill) barFill.style.width = pct + '%';
+
+      var stateEl = $('bat-state');
+      if (stateEl) {
+        var label = status === 'Charging' ? '正在充电'
+          : status === 'Full' ? '已充满'
+          : status === 'Discharging' ? '放电中'
+          : status === 'Not charging' ? '未充电'
+          : (status || '未连接');
+        stateEl.textContent = label;
+        stateEl.classList.toggle('is-charging', charging);
+      }
+      setText($('bat-sub'), charging && watt > 0.1
+        ? '当前约 ' + watt.toFixed(1) + ' W 输入'
+        : (connected ? '已连接电源，未处于充电状态' : '当前使用电池供电'));
+
+      setText($('m-watt'), watt > 0.05 ? watt.toFixed(1) : '--');
+      setText($('m-current'), cur > 0 ? (curA >= 1 ? curA.toFixed(2) : Math.round(curA * 1000) + 'm') : '--');
+      setText($('m-voltage'), volV > 0 ? volV.toFixed(2) : '--');
+      setText($('m-temp'), tempC > 0 ? tempC.toFixed(1) : '--');
+
+      if (full > 0) {
+        var mAh = full > 100000 ? Math.round(full / 1000) : Math.round(full);
+        setText($('bat-capacity'), mAh + ' mAh');
+      } else {
+        setText($('bat-capacity'), '--');
+      }
+
+      var sw = $('bypass-switch');
+      if (sw && !sw.dataset.busy) sw.checked = (m.BP || '0').trim() === '1';
+    });
+  }
+
+  function toggleBypass(on) {
+    var sw = $('bypass-switch');
+    if (sw) sw.dataset.busy = '1';
+    ctl('bypass ' + (on ? 'on' : 'off'), true).then(function (r) {
+      if (sw) delete sw.dataset.busy;
+      var out = (r.out || '').trim();
+      if (/^OK/.test(out)) toast(on ? '旁路供电已开启' : '旁路供电已关闭');
+      else {
+        toast(out.replace(/^ERR:/, '') || '操作失败');
+        if (sw) sw.checked = !on;
+      }
+      setTimeout(refreshPower, 800);
+    });
+  }
+
+  /* ─────────── 功能模块 ─────────── */
+  var FEATURE_META = {
+    'nexus-core': { name: '线程调度', desc: '核心亲和性与线程优先级调度', tag: '核心',
+               icon: '<path d="M4 7h6M14 7h6M4 17h6M14 17h6" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><circle cx="12" cy="7" r="2.2" stroke="currentColor" stroke-width="1.6"/><circle cx="9" cy="17" r="2.2" stroke="currentColor" stroke-width="1.6"/>' },
+    scene:   { name: 'Scene 调度', desc: '场景化性能策略接管', tag: '场景',
+               icon: '<path d="M4 18V9M9.3 18V5M14.6 18v-6M20 18v-9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>' },
+    mvt:     { name: '动态温控', desc: '按温度动态调整频率与充电', tag: '温控',
+               icon: '<path d="M12 3.5v9" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><circle cx="12" cy="16" r="4.2" stroke="currentColor" stroke-width="1.7"/>' },
+    'nexus-cache': { name: '缓存感知', desc: '依据缓存层级优化任务放置', tag: '缓存',
+               icon: '<rect x="4" y="4" width="16" height="16" rx="3.5" stroke="currentColor" stroke-width="1.6"/><path d="M4 9.5h16M9.5 4v16" stroke="currentColor" stroke-width="1.4" opacity=".6"/>' },
+    dex2oat: { name: 'dex2oat 微调', desc: '编译参数优化，加快应用冷启动', tag: '编译',
+               icon: '<path d="m9 8-4 4 4 4M15 8l4 4-4 4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>' },
+    vulkan:  { name: 'Vulkan 渲染', desc: '图形驱动渲染路径增强', tag: '图形',
+               icon: '<path d="m12 3 8 4.6v9.8L12 21l-8-4.6V7.6L12 3Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="m12 9.4 3.4 2v4L12 17.4l-3.4-2v-4L12 9.4Z" stroke="currentColor" stroke-width="1.3" opacity=".65"/>' }
+  };
+
+  var FEATURE_ORDER = ['nexus-core', 'scene', 'mvt', 'nexus-cache', 'dex2oat', 'vulkan', 'gamefps'];
+
+  FEATURE_META['gamefps'] = {
+    name: '游戏帧率', desc: '解除和平精英等游戏的帧率白名单限制', tag: '游戏',
+    icon: '<path d="M4 16.5V9.8c0-.9.7-1.6 1.6-1.6h2.1c.5 0 1-.2 1.3-.6l1.4-1.6c.4-.4.9-.6 1.4-.6h3.4c.5 0 1 .2 1.4.6l1.4 1.6c.3.4.8.6 1.3.6h2.1c.9 0 1.6.7 1.6 1.6v6.7c0 .9-.7 1.6-1.6 1.6H5.6c-.9 0-1.6-.7-1.6-1.6Z" stroke="currentColor" stroke-width="1.5"/><circle cx="12" cy="13.2" r="3.1" stroke="currentColor" stroke-width="1.5"/><path d="M17.6 10.6h.01" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>'
+  };
+
+  /* ─────────── 功能详情二级页 ─────────── */
+  function kv(out) {
+    var map = {};
+    (out || '').split('\n').forEach(function (l) {
+      var i = l.indexOf(':');
+      if (i > 0 && map[l.slice(0, i)] === undefined) map[l.slice(0, i)] = l.slice(i + 1);
+    });
+    return map;
+  }
+
+  function detailShell(meta, bodyHtml) {
+    $('detail-eyebrow').textContent = meta.eyebrow || 'Module';
+    $('detail-title').textContent = meta.name;
+    var sw = $('detail-switch');
+    sw.checked = (state.features[meta.id] || 'enabled') === 'enabled';
+    sw.disabled = (state.features[meta.id] || 'enabled') === 'uninstalled';
+    $('detail-switch-wrap').style.display = meta.noSwitch ? 'none' : '';
+    $('detail-body').innerHTML = bodyHtml;
+  }
+
+  function heroHtml(icon, title, sub) {
+    return '<div class="detail-hero"><div class="detail-hero-icon"><svg viewBox="0 0 24 24" fill="none">' +
+      icon + '</svg></div><div class="detail-hero-text"><b>' + title + '</b><span>' + sub + '</span></div></div>';
+  }
+
+  function cardHtml(title, inner, note) {
+    return '<div class="dcard"><div class="dcard-h">' + title + '</div>' + inner +
+      (note ? '<div class="dcard-note">' + note + '</div>' : '') + '</div>';
+  }
+
+  function rowHtml(id, title, sub, action) {
+    return '<button class="drow" id="' + id + '"><div class="drow-t">' + title +
+      (sub ? '<div class="drow-s">' + sub + '</div>' : '') +
+      '</div><div class="drow-a">' + (action || '›') + '</div></button>';
+  }
+
+  function specRow(k, v, accent) {
+    return '<div class="spec-row"><span class="spec-k">' + k +
+      '</span><span class="spec-v' + (accent ? ' is-accent' : '') + '">' + v + '</span></div>';
+  }
+
+  /* —— 线程调度 —— */
+  function renderCoreDetail() {
+    var meta = FEATURE_META['nexus-core'];
+    ctl('conf-info').then(function (r) {
+      var m = kv(r.out);
+      var html = heroHtml(meta.icon, 'Nexus Core', '按线程类型与缓存层级分配 CPU 亲和性') +
+        cardHtml('当前线程配置',
+          specRow('配置文件', m.NAME || 'applist.conf') +
+          specRow('规则条数', (m.LINES || '0') + ' 条', true) +
+          specRow('配置路径', '外部目录 /config'),
+          '配置存放在 /data/adb/LuciferNexus/config，覆盖安装不会被清空。') +
+        cardHtml('操作',
+          rowHtml('d-core-start', '启动引擎', '立即拉起调度进程') +
+          rowHtml('d-core-stop', '停止引擎', '停止调度并释放线程绑定') +
+          rowHtml('d-core-reload', '重载配置', '重新读取线程配置文件'));
+      detailShell(meta, html);
+      bindCoreActions();
+    });
+  }
+
+  function bindCoreActions() {
+    function act(cmd, okText) {
+      toast('执行中…');
+      ctl(cmd, true).then(function (r) {
+        toast(/^OK/.test((r.out || '').trim()) ? okText : ((r.out || '').replace(/^ERR:/, '') || '执行失败'));
+        setTimeout(refreshHome, 900);
+      });
+    }
+    var b;
+    if ((b = $('d-core-start'))) b.onclick = function () { act('start', '引擎已启动'); };
+    if ((b = $('d-core-stop'))) b.onclick = function () { act('stop', '引擎已停止'); };
+    if ((b = $('d-core-reload'))) b.onclick = function () { act('restart', '配置已重载'); };
+  }
+
+  /* —— Scene 调度 —— */
+  function renderSceneDetail() {
+    var meta = FEATURE_META['scene'];
+    ctl('scene').then(function (r) {
+      var m = kv(r.out);
+      var cur = m.MODE || 'hp';
+      var html = heroHtml(meta.icon, 'Scene 场景调度', '当前生效：' + (m.ACTIVE || '未同步')) +
+        cardHtml('调度模式',
+          '<div class="opt2" id="scene-opt">' +
+            '<button data-scene="hp" class="' + (cur === 'hp' ? 'is-on' : '') + '">高性能<small>优先帧率与响应</small></button>' +
+            '<button data-scene="lp" class="' + (cur === 'lp' ? 'is-on' : '') + '">低功耗<small>优先续航与温控</small></button>' +
+          '</div>',
+          '切换后需重启模块生效。Scene 配置仅保留骁龙 8 Elite（SM8750）版本。');
+      detailShell(meta, html);
+      qsa('#scene-opt button').forEach(function (b) {
+        b.onclick = function () {
+          ctl('scene set ' + b.getAttribute('data-scene'), true).then(function (r) {
+            if (/^OK/.test((r.out || '').trim())) {
+              qsa('#scene-opt button').forEach(function (x) { x.classList.remove('is-on'); });
+              b.classList.add('is-on');
+              toast('Scene 模式已切换，重启模块后生效');
+            } else toast('切换失败');
+          });
+        };
+      });
+    });
+  }
+
+  /* —— 动态温控：四档 —— */
+  var PROFILE_DESC = {
+    eco:     '限制 CPU 与 GPU 上限，收紧温度墙到 40℃，优先续航与低温。',
+    balance: '日常推荐。CPU 上限 75~80%，GPU 70%，温度墙 44℃。',
+    perf:    'CPU 与 GPU 全放开，温度墙放宽到 48℃，游戏与重载场景更跟手。',
+    max:     '全部解锁并关闭温度墙，GPU 锁定最高频。发热明显，仅建议插电或散热背夹使用。'
+  };
+  var PROFILE_LABEL = { eco: '省电', balance: '平衡', perf: '高性能', max: '极致' };
+
+  function renderMvtDetail() {
+    var meta = FEATURE_META['mvt'];
+    ctl('thermal').then(function (r) {
+      var m = kv(r.out);
+      var cur = m.PROFILE || 'balance';
+      var opts = '';
+      ['eco', 'balance', 'perf', 'max'].forEach(function (p) {
+        opts += '<button data-prof="' + p + '" class="' + (cur === p ? 'is-on' : '') + '">' +
+          PROFILE_LABEL[p] + '</button>';
+      });
+      // 解析 OPT:<序号>:<档位>:<名称>:<cpu%>:<gpu%>:<温度墙> 多行
+      var specs = '';
+      (r.out || '').split('\n').forEach(function (line) {
+        var mm = line.match(/^OPT:(\d+):([a-z]+):([^:]+):([^:]+):([^:]+):([^:]+)/);
+        if (!mm || mm[2] !== cur) return;
+        var cpu = mm[4].split('/');
+        specs = specRow('CPU 小核 / 大核上限', cpu[0] + '% / ' + cpu[1] + '%') +
+                specRow('GPU 频率上限', mm[5] + '%') +
+                specRow('温度墙', mm[6] === '0' ? '不限制' : mm[6] + '℃', true);
+      });
+      // 实际生效频率
+      var live = '';
+      var pols = [];
+      Object.keys(m).forEach(function (k) {
+        if (/^POL\d+$/.test(k)) pols.push(m[k]);
+      });
+      pols.forEach(function (v, i) {
+        var seg = v.split(':');
+        if (!seg[1]) return;
+        live += specRow('CPU 簇 ' + i, (Number(seg[1]) / 1000).toFixed(0) + ' MHz');
+      });
+      if (m.GPU) live += specRow('GPU 上限', (Number(m.GPU) / 1000000).toFixed(0) + ' MHz', true);
+
+      var html = heroHtml(meta.icon, '四档性能策略', '当前：' + (PROFILE_LABEL[cur] || '平衡')) +
+        cardHtml('选择档位', '<div class="seg" id="prof-seg">' + opts + '</div>' +
+          '<div class="seg-hint" id="prof-hint">' + PROFILE_DESC[cur] + '</div>') +
+        cardHtml('档位规格', specs) +
+        (live ? cardHtml('当前实际生效', live) : '') +
+        cardHtml('操作', rowHtml('d-mvt-restart', '重启温控服务', '档位切换后若未生效可尝试'));
+      detailShell(meta, html);
+      qsa('#prof-seg button').forEach(function (b) {
+        b.onclick = function () {
+          var p = b.getAttribute('data-prof');
+          if (p === cur) return;
+          toast('正在切换到「' + PROFILE_LABEL[p] + '」…');
+          ctl('thermal set ' + p, true).then(function (r) {
+            if (/^PROFILE|^OK/.test((r.out || '').trim())) {
+              qsa('#prof-seg button').forEach(function (x) { x.classList.remove('is-on'); });
+              b.classList.add('is-on');
+              $('prof-hint').textContent = PROFILE_DESC[p];
+              toast('已切换为「' + PROFILE_LABEL[p] + '」，立即生效');
+              setTimeout(renderMvtDetail, 1600);
+            } else toast('切换失败');
+          });
+        };
+      });
+      var rb = $('d-mvt-restart');
+      if (rb) rb.onclick = function () {
+        ctl('mvt-restart', true).then(function () { toast('温控服务已重启'); setTimeout(renderMvtDetail, 1200); });
+      };
+    });
+  }
+
+  /* —— 缓存感知 —— */
+  function renderCacheDetail() {
+    var meta = FEATURE_META['nexus-cache'];
+    detailShell(meta,
+      heroHtml(meta.icon, 'Nexus Cache', '依据缓存层级优化任务放置') +
+      cardHtml('工作方式',
+        specRow('调度依据', 'L3 缓存拓扑') +
+        specRow('作用对象', '后台与轻负载线程') +
+        specRow('默认状态', '随模块启动'),
+        '该功能为二进制守护进程，无额外可调参数。关闭后需重启模块才能彻底退出。') +
+      cardHtml('操作', rowHtml('d-cache-restart', '重启缓存守护', '重新拉起 nexus-cache 进程')));
+    var b = $('d-cache-restart');
+    if (b) b.onclick = function () {
+      ctl('feat off nexus-cache', true).then(function () {
+        setTimeout(function () {
+          ctl('feat on nexus-cache', true).then(function () { toast('缓存守护已重启'); });
+        }, 700);
+      });
+    };
+  }
+
+  /* —— dex2oat —— */
+  var DEX_MODES = [
+    { id: 'speed-profile', name: '按热点编译', sub: '默认，平衡启动速度与空间' },
+    { id: 'speed', name: '全量编译', sub: '启动最快，占用空间更大' },
+    { id: 'everything', name: '全部编译', sub: '最激进，首次开机耗时明显' },
+    { id: 'verify', name: '仅校验', sub: '最省空间，启动略慢' }
+  ];
+  function renderDexDetail() {
+    var meta = FEATURE_META['dex2oat'];
+    ctl('dex').then(function (r) {
+      var m = kv(r.out);
+      var cur = m.MODE || 'speed-profile';
+      var btns = DEX_MODES.map(function (o) {
+        return '<button data-dex="' + o.id + '" class="' + (cur === o.id ? 'is-on' : '') + '">' +
+          o.name + '<small>' + o.sub + '</small></button>';
+      }).join('');
+      detailShell(meta,
+        heroHtml(meta.icon, 'dex2oat 编译优化', '调整应用安装与运行期的编译策略') +
+        '<div class="dcard"><div class="dcard-h">编译模式</div><div class="opt2" id="dex-opt">' +
+        btns + '</div><div class="dcard-note">切换后立即写入系统属性，对新安装的应用生效。</div></div>');
+      qsa('#dex-opt button').forEach(function (b) {
+        b.onclick = function () {
+          ctl('dex set ' + b.getAttribute('data-dex'), true).then(function (r) {
+            if (/^OK/.test((r.out || '').trim())) {
+              qsa('#dex-opt button').forEach(function (x) { x.classList.remove('is-on'); });
+              b.classList.add('is-on');
+              toast('编译模式已切换');
+            } else toast('切换失败');
+          });
+        };
+      });
+    });
+  }
+
+  /* —— Vulkan —— */
+  function renderVulkanDetail() {
+    var meta = FEATURE_META['vulkan'];
+    detailShell(meta,
+      heroHtml(meta.icon, 'Vulkan 渲染', 'HWUI 渲染后端切换为 skiavk') +
+      cardHtml('当前版本',
+        specRow('Vulkan API', '1.4', true) +
+        specRow('渲染后端', 'skiavk') +
+        specRow('要求', 'Android 15 (SDK 35) 及以上'),
+        'Vulkan 1.4 是 Khronos 现行最新版本，Android 16 起新机强制支持。' +
+        '开启后系统 UI 与应用绘制走 Vulkan 路径，降低驱动层开销。') +
+      cardHtml('已启用特性',
+        specRow('动态渲染', 'enable_dynamic_rendering') +
+        specRow('同步 2', 'synchronization2') +
+        specRow('描述符索引', 'descriptor_indexing') +
+        specRow('纹理缓存', '88 MB') +
+        specRow('图层缓存', '64 MB')));
+  }
+
+  /* —— 游戏帧率 —— */
+  function renderGameFpsDetail() {
+    var meta = FEATURE_META['gamefps'];
+    ctl('gamefps get').then(function (r) {
+      var m = kv(r.out);
+      var spoof = m.SPOOF_CFG === '1';
+      var html = heroHtml(meta.icon, '游戏帧率解锁', '当前机型：' + (m.MODEL || '未知')) +
+        cardHtml('解锁方式',
+          specRow('系统刷新率', (m.REFRESH || '120') + ' Hz', true) +
+          specRow('游戏配置文件', (m.INI_COUNT || '0') + ' 个已改写') +
+          specRow('游戏进程', m.GAME_RUNNING === '1' ? '运行中' : '未运行'),
+          '同时做两件事：锁定系统 120Hz；改写和平精英的帧率配置，把各画质档上限拉到 120。' +
+          '游戏首次启动后配置文件才会生成，若显示 0 个请先开一局游戏再点「立即应用」。') +
+        cardHtml('机型伪装（高级）',
+          '<div class="opt2" id="spoof-opt">' +
+            '<button data-spoof="0" class="' + (spoof ? '' : 'is-on') + '">关闭<small>默认，推荐</small></button>' +
+            '<button data-spoof="1" class="' + (spoof ? 'is-on' : '') + '">开启<small>仅游戏运行时伪装</small></button>' +
+          '</div>',
+          '游戏按机型白名单决定帧率档位。开启后在游戏运行期间把机型临时伪装成已适配机型，退出游戏自动还原。' +
+          '可能影响相机、银行类应用的机型判断，非必要不建议开启。') +
+        cardHtml('操作',
+          rowHtml('d-fps-apply', '立即应用', '改写游戏配置并锁定刷新率') +
+          rowHtml('d-fps-restore', '还原', '恢复系统刷新率与机型'));
+      detailShell(meta, html);
+      qsa('#spoof-opt button').forEach(function (b) {
+        b.onclick = function () {
+          var v = b.getAttribute('data-spoof');
+          ctl('gamefps spoof ' + (v === '1' ? 'on' : 'off'), true).then(function (r) {
+            if (/^OK/.test((r.out || '').trim())) {
+              qsa('#spoof-opt button').forEach(function (x) { x.classList.remove('is-on'); });
+              b.classList.add('is-on');
+              toast(v === '1' ? '机型伪装已开启，重启模块后守护生效' : '机型伪装已关闭');
+            } else toast('操作失败');
+          });
+        };
+      });
+      var a = $('d-fps-apply'), c = $('d-fps-restore');
+      if (a) a.onclick = function () {
+        ctl('gamefps apply', true).then(function () { toast('已应用'); setTimeout(renderGameFpsDetail, 900); });
+      };
+      if (c) c.onclick = function () {
+        ctl('gamefps off', true).then(function () { toast('已还原'); setTimeout(renderGameFpsDetail, 900); });
+      };
+    });
+  }
+
+  var DETAIL_RENDER = {
+    'nexus-core': renderCoreDetail,
+    scene: renderSceneDetail,
+    mvt: renderMvtDetail,
+    'nexus-cache': renderCacheDetail,
+    dex2oat: renderDexDetail,
+    vulkan: renderVulkanDetail,
+    gamefps: renderGameFpsDetail
+  };
+
+  function openDetail(id) {
+    state.detailId = id;
+    go('detail');
+  }
+
+  function closeDetail() {
+    go('features');
+  }
+
+  function loadDetail() {
+    var id = state.detailId;
+    var fn = DETAIL_RENDER[id];
+    if (!fn) { closeDetail(); return; }
+    var body = $('detail-body');
+    if (body) body.innerHTML = '<div class="skeleton-row"></div><div class="skeleton-row"></div>';
+    fn();
+    // 开关状态与功能页保持一致
+    var sw = $('detail-switch');
+    if (sw) sw.checked = (state.features[id] || 'enabled') === 'enabled';
+  }
+
+  function loadFeatures() {
+    return ctl('feat-list').then(function (r) {
+      var map = {};
+      (r.out || '').split('\n').forEach(function (line) {
+        var m = line.trim().match(/^([a-z0-9_-]+)=(enabled|disabled|uninstalled)$/i);
+        if (m) map[m[1].toLowerCase()] = m[2].toLowerCase();
+      });
+      state.features = map;
+      renderFeatures(map);
+    });
+  }
+
+  function renderFeatures(map) {
+    var box = $('feature-list');
+    if (!box) return;
+    if (!Object.keys(map).length) {
+      box.innerHTML = '<div class="cpu-empty">未能读取功能状态，请检查模块是否已激活</div>';
+      return;
+    }
+    var html = '';
+    FEATURE_ORDER.forEach(function (id) {
+      var meta = FEATURE_META[id];
+      if (!meta) return;
+      var st = map[id] || 'enabled';
+      var on = st === 'enabled';
+      var tagText = st === 'uninstalled' ? '已卸载' : (on ? meta.tag : '已停用');
+      html += '' +
+        '<div class="feature-item' + (on ? '' : ' is-off') + '" data-feature="' + id + '">' +
+          '<div class="feature-icon"><svg viewBox="0 0 24 24" fill="none">' + meta.icon + '</svg></div>' +
+          '<div class="feature-body">' +
+            '<div class="feature-name">' + meta.name +
+              '<span class="feature-tag' + (on ? '' : ' is-off') + '">' + tagText + '</span>' +
+            '</div>' +
+            '<div class="feature-desc">' + meta.desc + '</div>' +
+          '</div>' +
+          '<label class="switch"><input type="checkbox" data-toggle="' + id + '"' + (on ? ' checked' : '') +
+            (st === 'uninstalled' ? ' disabled' : '') + '><span class="switch-track"><span class="switch-knob"></span></span></label>' +
+        '</div>';
+    });
+    box.innerHTML = html;
+
+    qsa('input[data-toggle]', box).forEach(function (inp) {
+      inp.addEventListener('change', function () {
+        onFeatureToggle(inp.getAttribute('data-toggle'), inp.checked, inp);
+      });
+    });
+
+    // 点击行（非开关）进入详情设置页
+    qsa('.feature-item', box).forEach(function (item) {
+      item.addEventListener('click', function (e) {
+        if (e.target.closest('.switch')) return;
+        openDetail(item.getAttribute('data-feature'));
+      });
+    });
+  }
+
+  function onFeatureToggle(id, enable, inp) {
+    var item = inp.closest('.feature-item');
+    var meta = FEATURE_META[id] || { name: id };
+    if (id === 'gamefps') {
+      inp.disabled = true;
+      ctl('gamefps ' + (enable ? 'on' : 'off'), true).then(function (r) {
+        inp.disabled = false;
+        var ok = /^OK/.test((r.out || '').trim());
+        if (item) item.classList.toggle('is-off', !enable);
+        toast(ok ? (meta.name + (enable ? ' 已启用' : ' 已停用')) : '操作失败');
+        if (state.features) state.features[id] = enable ? 'enabled' : 'disabled';
+      });
+      return;
+    }
+    if (item) item.classList.toggle('is-off', !enable);
+    inp.disabled = true;
+    ctl('feat ' + (enable ? 'on' : 'off') + ' ' + id, true).then(function (r) {
+      inp.disabled = false;
+      var out = (r.out || '').trim();
+      if (/^OK/.test(out)) {
+        toast(meta.name + (enable ? ' 已启用' : ' 已停用'));
+        if (state.features) state.features[id] = enable ? 'enabled' : 'disabled';
+        var tag = item && item.querySelector('.feature-tag');
+        if (tag) {
+          tag.textContent = enable ? (meta.tag || '已启用') : '已停用';
+          tag.classList.toggle('is-off', !enable);
+        }
+        if (id === 'nexus-core') setTimeout(refreshHome, 900);
+      } else {
+        toast(out.replace(/^ERR:/, '') || '操作失败');
+        inp.checked = !enable;
+        if (item) item.classList.toggle('is-off', enable);
+      }
+    }, function () {
+      inp.disabled = false;
+    });
+  }
+
+  /* ─────────── 日志 ─────────── */
+  // 日志里可能出现引擎代号，展示层统一品牌化
+  function brandText(s) {
+    return String(s)
+      .replace(/alkipt/gi, 'nexus-core')
+      .replace(/alkitro/gi, 'nexus-cache')
+      .replace(/nexus-core-ebpf\.o/gi, '\u0001')
+      .replace(/nexus-core/gi, 'Nexus Core')
+      .replace(/nexus-cache/gi, 'Nexus Cache')
+      .replace(/\u0001/g, 'nexus-core-ebpf.o');
+  }
+
+  var LOG_LABEL = { service: '服务', core: '调度', 'nexus-cache': '缓存', scene: '场景', mvt_thermal: '温控', uiboost: '流畅', module: '模块' };
+
+  function logLabel(name) {
+    var k = String(name).toLowerCase();
+    if (LOG_LABEL[k]) return LOG_LABEL[k];
+    return name;
+  }
+
+  function ensureLogTabs() {
+    var row = $('log-tabs');
+    if (!row || row.dataset.ready === '1') return Promise.resolve();
+    return ctl('logs-list').then(function (r) {
+      var files = (r.out || '').split('\n').map(function (s) { return s.trim(); }).filter(Boolean);
+      if (!files.length) {
+        row.innerHTML = '<button class="chip is-active" data-log="service">service</button>';
+        row.dataset.ready = '1';
+        state.logCat = 'service';
+        return;
+      }
+      var prefer = ['service', 'core', 'scene', 'mvt_thermal', 'uiboost', 'module'];
+      files.sort(function (a, b) {
+        var ia = prefer.indexOf(a), ib = prefer.indexOf(b);
+        return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
+      });
+      row.innerHTML = files.map(function (f) {
+        return '<button class="chip" data-log="' + f + '">' + logLabel(f) + '</button>';
+      }).join('');
+      row.dataset.ready = '1';
+      state.logCat = files[0];
+      qsa('.chip', row).forEach(function (c) {
+        c.classList.toggle('is-active', c.getAttribute('data-log') === state.logCat);
+      });
+    });
+  }
+
+  function refreshLog() {
+    return ensureLogTabs().then(function () {
+      var cat = state.logCat || 'service';
+      qsa('#log-tabs .chip').forEach(function (c) {
+        c.classList.toggle('is-active', c.getAttribute('data-log') === cat);
+      });
+      var pre = $('log-content');
+      if (!pre) return;
+      return ctl('logs ' + cat).then(function (r) {
+        var text = brandText((r.out || '').trim());
+        pre.textContent = text || '（该分类暂无日志）';
+        var box = pre.parentElement;
+        if (box) box.scrollTop = box.scrollHeight;
+      });
+    });
+  }
+
+  function clearLog() {
+    var cat = state.logCat || 'service';
+    ctl('logs-clear ' + cat, true).then(function () {
+      toast('已清空 ' + cat + ' 日志');
+      refreshLog();
+    });
+  }
+
+  /* ─────────── 模块操作 ─────────── */
+  function restartModule() {
+    toast('正在重启模块服务…');
+    ctl('restart', true).then(function (r) {
+      var out = (r.out || '').trim();
+      toast(/^OK/.test(out) ? '服务已重启' : (out.replace(/^ERR:/, '') || '重启指令已发出'));
+      setTimeout(refreshHome, 1200);
+    });
+  }
+
+  function reloadConfig() {
+    exec('sh "' + MODDIR + '/action.sh" reload all', true).then(function (r) {
+      toast((r.out || '').trim() || '配置已重载');
+    });
+  }
+
+  /* ─────────── 自检 ─────────── */
+  function runSelfTest() {
+    var box = $('selftest-out');
+    if (box) { box.textContent = '检测中…'; box.classList.add('is-show'); }
+    return ctl('selftest', true).then(function (r) {
+      var out = (r.out || '').trim();
+      if (!out) {
+        if (box) box.textContent = '× WebUI 执行桥无响应\n· 命令未返回任何内容\n· 请确认模块已激活并重启管理器后重试';
+        state.bridge = 'fail';
+        toast('执行桥无响应');
+        return;
+      }
+      state.bridge = 'ok';
+      var lines = out.split('\n').filter(Boolean).map(function (l) {
+        var i = l.indexOf(':');
+        var k = l.slice(0, i), v = l.slice(i + 1);
+        var name = {
+          BRIDGE: '执行桥', MODDIR: '模块目录', PATH: '模块路径', CTL: '控制脚本',
+          ACTION: 'action.sh', ENGINE: '引擎文件', CONF: '调度配置',
+          MVT: '温控脚本', LOGDIR: '日志目录', STATE: '功能状态',
+          EXTDIR: '外部配置目录', SNAP: '原始快照', ROOT: '运行权限'
+        }[k] || k;
+        var okFlag = (v === '1' || v === 'ok' || (k === 'ROOT' && v === '0'));
+        var mark = (v === '0' && k !== 'ROOT') ? '×' : (okFlag ? '✓' : '·');
+        return mark + ' ' + name + '：' + v;
+      });
+      if (box) box.textContent = lines.join('\n');
+    });
+  }
+
+  /* ─────────── 诊断包 ─────────── */
+  function runBugreport() {
+    var box = $('selftest-out');
+    if (box) { box.textContent = '正在打包日志与设备信息…'; box.classList.add('is-show'); }
+    toast('正在打包…');
+    return ctl('bugreport', true).then(function (r) {
+      var out = (r.out || '').trim();
+      if (out.indexOf('OK:') === 0) {
+        var p = out.slice(3);
+        if (box) box.textContent = '✓ 诊断包已导出\n' + p;
+        toast('已保存到 Download');
+      } else {
+        if (box) box.textContent = '× 导出失败\n' + (out || '执行桥无响应');
+        toast('导出失败');
+      }
+    });
+  }
+
+  /* ─────────── 还原系统参数（两次点击确认） ─────────── */
+  var _restoreArmed = 0;
+  function runRestore() {
+    var now = Date.now();
+    if (now - _restoreArmed > 4000) {
+      _restoreArmed = now;
+      toast('再次点击以确认还原');
+      return;
+    }
+    _restoreArmed = 0;
+    toast('正在还原…');
+    return ctl('restore', true).then(function (r) {
+      var out = (r.out || '').trim();
+      if (out.indexOf('OK:restored:') === 0) {
+        toast('已还原 ' + out.split(':')[2] + ' 项参数');
+      } else {
+        toast(out.replace(/^ERR:/, '') || '还原失败');
+      }
+      refreshHome();
+    });
+  }
+
+  /* ─────────── 轮询 ─────────── */
+  var pollTimer = null;
+  function schedulePolling() {
+    if (pollTimer) clearInterval(pollTimer);
+    pollTimer = setInterval(function () {
+      if (document.hidden) return;
+      if (state.page === 'home') refreshHome();
+      else if (state.page === 'power') refreshPower();
+    }, state.rate);
+  }
+
+  /* ─────────── 事件绑定 ─────────── */
+  function bind() {
+    qsa('.dock-item').forEach(function (b) {
+      b.addEventListener('click', function () { go(b.getAttribute('data-nav')); });
+    });
+
+    var tb = $('theme-btn');
+    if (tb) tb.addEventListener('click', function () {
+      var cur = document.documentElement.getAttribute('data-theme');
+      applyTheme(cur === 'dark' ? 'light' : 'dark');
+    });
+
+    qsa('#theme-seg button').forEach(function (b) {
+      b.addEventListener('click', function () { applyTheme(b.getAttribute('data-theme-set')); });
+    });
+
+    qsa('#rate-seg button').forEach(function (b) {
+      b.addEventListener('click', function () {
+        state.rate = num(b.getAttribute('data-rate'), 3000);
+        try { localStorage.setItem(LS_RATE, String(state.rate)); } catch (e) {}
+        qsa('#rate-seg button').forEach(function (x) { x.classList.toggle('is-active', x === b); });
+        schedulePolling();
+        toast('刷新频率 ' + (state.rate / 1000) + ' 秒');
+      });
+    });
+
+    // 功能详情二级页
+    var back = $('detail-back');
+    if (back) back.addEventListener('click', closeDetail);
+    var dsw = $('detail-switch');
+    if (dsw) dsw.addEventListener('change', function () {
+      var id = state.detailId;
+      if (!id) return;
+      var meta = FEATURE_META[id] || { name: id };
+      if (id === 'gamefps') {
+        ctl('gamefps ' + (dsw.checked ? 'on' : 'off'), true).then(function (r) {
+          if (/^OK/.test((r.out || '').trim())) {
+            state.features[id] = dsw.checked ? 'enabled' : 'disabled';
+            toast(meta.name + (dsw.checked ? ' 已启用' : ' 已停用'));
+            loadFeatures();
+          } else { toast('操作失败'); dsw.checked = !dsw.checked; }
+        });
+        return;
+      }
+      ctl('feat ' + (dsw.checked ? 'on' : 'off') + ' ' + id, true).then(function (r) {
+        if (/^OK/.test((r.out || '').trim())) {
+          state.features[id] = dsw.checked ? 'enabled' : 'disabled';
+          toast(meta.name + (dsw.checked ? ' 已启用' : ' 已停用'));
+          loadFeatures();
+          if (id === 'nexus-core') setTimeout(refreshHome, 900);
+        } else { toast('操作失败'); dsw.checked = !dsw.checked; }
+      });
+    });
+
+    var toggleBtn = $('btn-toggle-engine');
+    if (toggleBtn) toggleBtn.addEventListener('click', toggleEngine);
+
+    var r1 = $('btn-restart-module');
+    if (r1) r1.addEventListener('click', restartModule);
+    var r2 = $('btn-restart-2');
+    if (r2) r2.addEventListener('click', restartModule);
+    var rl = $('btn-reload');
+    if (rl) rl.addEventListener('click', reloadConfig);
+    var st = $('btn-selftest');
+    if (st) st.addEventListener('click', runSelfTest);
+    var br = $('btn-bugreport');
+    if (br) br.addEventListener('click', runBugreport);
+    var rs = $('btn-restore');
+    if (rs) rs.addEventListener('click', runRestore);
+
+    var bp = $('bypass-switch');
+    if (bp) bp.addEventListener('change', function () { toggleBypass(bp.checked); });
+
+    var logTabs = $('log-tabs');
+    if (logTabs) logTabs.addEventListener('click', function (e) {
+      var chip = e.target.closest('.chip');
+      if (!chip) return;
+      state.logCat = chip.getAttribute('data-log');
+      qsa('.chip', logTabs).forEach(function (c) { c.classList.toggle('is-active', c === chip); });
+      refreshLog();
+    });
+
+    var lr = $('btn-log-refresh');
+    if (lr) lr.addEventListener('click', refreshLog);
+    var lc = $('btn-log-clear');
+    if (lc) lc.addEventListener('click', clearLog);
+
+    if (mql) {
+      var onChange = function () {
+        var saved = 'light';
+        try { saved = localStorage.getItem(LS_THEME) || 'light'; } catch (e) {}
+        if (saved === 'auto') applyTheme('auto');
+      };
+      if (mql.addEventListener) mql.addEventListener('change', onChange);
+      else if (mql.addListener) mql.addListener(onChange);
+    }
+
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden && (state.page === 'home' || state.page === 'power')) {
+        PAGE_LOADERS[state.page]();
+      }
+    });
+  }
+
+  /* ─────────── 启动 ─────────── */
+  function boot() {
+    loadTheme();
+
+    var savedRate = 3000;
+    try { savedRate = num(localStorage.getItem(LS_RATE), 3000); } catch (e) {}
+    if (savedRate !== 2000 && savedRate !== 3000 && savedRate !== 5000) savedRate = 3000;
+    state.rate = savedRate;
+    qsa('#rate-seg button').forEach(function (b) {
+      b.classList.toggle('is-active', num(b.getAttribute('data-rate')) === savedRate);
+    });
+
+    bind();
+    go('home');
+    schedulePolling();
+
+    // 首屏探测执行桥（管理器注入桥偶有延迟，失败重试一次）
+    probeBridge(0);
+  }
+
+  function probeBridge(attempt) {
+    return ctl('selftest', true).then(function (r) {
+      if ((r.out || '').indexOf('BRIDGE:ok') >= 0) {
+        state.bridge = 'ok';
+        refreshHome();
+        return true;
+      }
+      if (attempt < 2) {
+        return new Promise(function (res) {
+          setTimeout(function () { res(probeBridge(attempt + 1)); }, 1200);
+        });
+      }
+      state.bridge = 'fail';
+      setEnginePill(false, '未连接');
+      setText($('hero-state'), '未连接到模块');
+      setText($('hero-note'), 'WebUI 执行桥不可用，请在设置页运行自检');
+      var b = $('btn-toggle-engine');
+      if (b) b.disabled = true;
+      return false;
+    });
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', boot);
+  } else {
+    boot();
+  }
+})();

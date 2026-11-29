@@ -1,0 +1,333 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,maximum-scale=1,user-scalable=no">
+<meta name="theme-color" content="#F1F3F6">
+<meta name="color-scheme" content="light dark">
+<title>LuciferNexus</title>
+<link rel="stylesheet" href="style.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+<div class="grain" aria-hidden="true"></div>
+
+<div class="app">
+
+  <!-- ══════════ 顶栏 ══════════ -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">
+        <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path d="M12 2.6 21 7v10l-9 4.4L3 17V7l9-4.4Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+          <path d="M12 8.2 16.4 10.6v4.8L12 17.8 7.6 15.4v-4.8L12 8.2Z" fill="currentColor" opacity=".22"/>
+        </svg>
+      </div>
+      <div class="brand-text">
+        <h1>LuciferNexus</h1>
+        <p id="brand-sub">调度核心</p>
+      </div>
+    </div>
+    <div class="top-actions">
+      <div class="engine-pill" id="engine-pill" data-state="wait">
+        <i></i><span id="engine-pill-text">检测中</span>
+      </div>
+      <button class="icon-btn" id="theme-btn" aria-label="切换主题">
+        <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <circle cx="12" cy="12" r="4.2" stroke="currentColor" stroke-width="1.6"/>
+          <path d="M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6l1.4 1.4M17 17l1.4 1.4M18.4 5.6 17 7M7 17l-1.4 1.4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+        </svg>
+      </button>
+    </div>
+  </header>
+
+  <!-- ══════════ 页面视口 ══════════ -->
+  <main class="viewport" id="viewport">
+
+    <!-- ───── 概览 ───── -->
+    <section class="page is-active" data-page="home">
+      <div class="page-head">
+        <p class="eyebrow">Runtime</p>
+        <h2 class="page-title">运行概览</h2>
+      </div>
+
+      <div class="hero" id="hero-card" data-state="wait">
+        <div class="hero-glow" aria-hidden="true"></div>
+        <div class="hero-head">
+          <span class="dot"></span>
+          <span id="hero-state">正在检测引擎</span>
+        </div>
+        <div class="hero-body">
+          <p class="hero-label">线程调度引擎</p>
+          <div class="hero-value" id="hero-engine">Nexus Core</div>
+          <p class="hero-note" id="hero-note">等待读取运行状态…</p>
+        </div>
+        <div class="hero-metrics">
+          <div class="hm">
+            <span class="hm-k">进程 PID</span>
+            <span class="hm-v" id="m-pid">--</span>
+          </div>
+          <div class="hm">
+            <span class="hm-k">运行时长</span>
+            <span class="hm-v" id="m-uptime">--</span>
+          </div>
+          <div class="hm">
+            <span class="hm-k">eBPF</span>
+            <span class="hm-v" id="m-ebpf">--</span>
+          </div>
+        </div>
+      </div>
+
+      <p class="section-label">设备信息</p>
+      <div class="info-grid">
+        <div class="info-cell">
+          <span class="info-k">机型</span>
+          <span class="info-v" id="i-device">--</span>
+        </div>
+        <div class="info-cell">
+          <span class="info-k">平台</span>
+          <span class="info-v" id="i-soc">--</span>
+        </div>
+        <div class="info-cell">
+          <span class="info-k">架构</span>
+          <span class="info-v" id="i-arch">--</span>
+        </div>
+        <div class="info-cell">
+          <span class="info-k">核心</span>
+          <span class="info-v" id="i-cores">--</span>
+        </div>
+      </div>
+
+      <p class="section-label">核心频率</p>
+      <div class="card cpu-card">
+        <div class="cpu-list" id="cpu-list">
+          <div class="cpu-empty">读取中…</div>
+        </div>
+      </div>
+
+      <div class="btn-row">
+        <button class="btn btn-primary" id="btn-toggle-engine" disabled>停用引擎</button>
+        <button class="btn btn-ghost" id="btn-restart-module">重启模块</button>
+      </div>
+    </section>
+
+    <!-- ───── 充电 ───── -->
+    <section class="page" data-page="power">
+      <div class="page-head">
+        <p class="eyebrow">Power</p>
+        <h2 class="page-title">充电状态</h2>
+      </div>
+
+      <div class="battery-card">
+        <div class="ring-wrap">
+          <svg class="ring" viewBox="0 0 128 128" aria-hidden="true">
+            <circle class="ring-track" cx="64" cy="64" r="54"/>
+            <circle class="ring-fill" id="ring-fill" cx="64" cy="64" r="54"/>
+          </svg>
+          <div class="ring-center">
+            <div class="ring-pct" id="bat-pct">--</div>
+            <div class="ring-unit">%</div>
+          </div>
+        </div>
+        <div class="bat-side">
+          <div class="bat-state" id="bat-state">未连接</div>
+          <div class="bat-sub" id="bat-sub">等待读取电池数据</div>
+          <div class="bat-bar"><span id="bat-bar-fill"></span></div>
+        </div>
+      </div>
+
+      <div class="metric-grid">
+        <div class="metric-cell">
+          <span class="metric-k">功率</span>
+          <span class="metric-v" id="m-watt">--</span>
+          <span class="metric-u">W</span>
+        </div>
+        <div class="metric-cell">
+          <span class="metric-k">电流</span>
+          <span class="metric-v" id="m-current">--</span>
+          <span class="metric-u">A</span>
+        </div>
+        <div class="metric-cell">
+          <span class="metric-k">电压</span>
+          <span class="metric-v" id="m-voltage">--</span>
+          <span class="metric-u">V</span>
+        </div>
+        <div class="metric-cell">
+          <span class="metric-k">温度</span>
+          <span class="metric-v" id="m-temp">--</span>
+          <span class="metric-u">℃</span>
+        </div>
+      </div>
+
+      <div class="card row-card">
+        <div class="row-main">
+          <div class="row-title">旁路供电</div>
+          <div class="row-sub">边玩边充时直接供电，降低电池发热</div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="bypass-switch">
+          <span class="switch-track"><span class="switch-knob"></span></span>
+        </label>
+      </div>
+
+      <div class="card row-card">
+        <div class="row-main">
+          <div class="row-title">设计容量</div>
+          <div class="row-sub">电池管理系统读取值</div>
+        </div>
+        <div class="row-value" id="bat-capacity">--</div>
+      </div>
+    </section>
+
+    <!-- ───── 功能 ───── -->
+    <section class="page" data-page="features">
+      <div class="page-head">
+        <p class="eyebrow">Modules</p>
+        <h2 class="page-title">功能模块</h2>
+      </div>
+      <p class="page-desc">点击任一功能进入详情设置，可调参数与运行状态都在里面。</p>
+      <div class="feature-list" id="feature-list">
+        <div class="skeleton-row"></div>
+        <div class="skeleton-row"></div>
+        <div class="skeleton-row"></div>
+      </div>
+    </section>
+
+    <!-- ───── 功能详情（二级页） ───── -->
+    <section class="page" data-page="detail">
+      <div class="detail-top">
+        <button class="back-btn" id="detail-back" aria-label="返回">
+          <svg viewBox="0 0 24 24" fill="none"><path d="M14.5 5.5 8 12l6.5 6.5" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+        <div class="detail-heading">
+          <p class="eyebrow" id="detail-eyebrow">Module</p>
+          <h2 class="page-title" id="detail-title">功能详情</h2>
+        </div>
+        <label class="switch switch-lg" id="detail-switch-wrap">
+          <input type="checkbox" id="detail-switch"><span class="switch-track"><span class="switch-knob"></span></span>
+        </label>
+      </div>
+      <div class="detail-body" id="detail-body"></div>
+    </section>
+
+    <!-- ───── 日志 ───── -->
+    <section class="page" data-page="logs">
+      <div class="page-head">
+        <p class="eyebrow">Logs</p>
+        <h2 class="page-title">运行日志</h2>
+      </div>
+      <div class="chip-row" id="log-tabs">
+        <button class="chip is-active" data-log="service">service</button>
+      </div>
+      <div class="log-box">
+        <pre id="log-content">选择一个日志分类查看</pre>
+      </div>
+      <div class="btn-row">
+        <button class="btn btn-ghost" id="btn-log-refresh">刷新</button>
+        <button class="btn btn-ghost" id="btn-log-clear">清空</button>
+      </div>
+    </section>
+
+    <!-- ───── 设置 ───── -->
+    <section class="page" data-page="settings">
+      <div class="page-head">
+        <p class="eyebrow">Settings</p>
+        <h2 class="page-title">设置</h2>
+      </div>
+
+      <div class="card stack-card">
+        <div class="row-title">外观主题</div>
+        <div class="segmented" id="theme-seg">
+          <button data-theme-set="light">浅色</button>
+          <button data-theme-set="dark">深色</button>
+          <button data-theme-set="auto">跟随系统</button>
+        </div>
+      </div>
+
+      <div class="card stack-card">
+        <div class="row-title">数据刷新频率</div>
+        <div class="segmented" id="rate-seg">
+          <button data-rate="2000">2 秒</button>
+          <button data-rate="3000">3 秒</button>
+          <button data-rate="5000">5 秒</button>
+        </div>
+      </div>
+
+      <div class="card list-card">
+        <button class="list-row" id="btn-reload">
+          <span>重载配置</span>
+          <span class="list-arrow">›</span>
+        </button>
+        <button class="list-row" id="btn-restart-2">
+          <span>重启模块</span>
+          <span class="list-arrow">›</span>
+        </button>
+        <button class="list-row" id="btn-selftest">
+          <span>运行自检</span>
+          <span class="list-arrow">›</span>
+        </button>
+      </div>
+
+      <div class="card list-card">
+        <button class="list-row" id="btn-bugreport">
+          <span>
+            导出诊断包
+            <span class="row-sub">日志 + 状态 + 内核现场，存到 Download</span>
+          </span>
+          <span class="list-arrow">›</span>
+        </button>
+        <button class="list-row" id="btn-restore">
+          <span>
+            还原系统参数
+            <span class="row-sub">把 CPU 调度与温控恢复为首次启动前的状态</span>
+          </span>
+          <span class="list-arrow">›</span>
+        </button>
+      </div>
+
+      <div class="card stack-card">
+        <div class="row-title">配置存放位置</div>
+        <div class="path-line" id="conf-path">/data/adb/LuciferNexus/config</div>
+        <div class="row-hint">配置独立于模块目录，覆盖安装不会丢失</div>
+      </div>
+
+      <pre class="selftest-out" id="selftest-out"></pre>
+
+      <div class="about">
+        <div class="about-name">LuciferNexus</div>
+        <div class="about-meta">v4.0.0 · 骁龙 8 Elite</div>
+        <div class="about-meta dim" id="about-device">--</div>
+      </div>
+    </section>
+
+  </main>
+
+  <!-- ══════════ 底部胶囊 ══════════ -->
+  <nav class="dock" id="dock">
+    <button class="dock-item is-active" data-nav="home" aria-label="概览">
+      <svg viewBox="0 0 24 24" fill="none"><rect x="3.4" y="3.4" width="7" height="7" rx="2" stroke="currentColor" stroke-width="1.6"/><rect x="13.6" y="3.4" width="7" height="7" rx="2" stroke="currentColor" stroke-width="1.6"/><rect x="3.4" y="13.6" width="7" height="7" rx="2" stroke="currentColor" stroke-width="1.6"/><rect x="13.6" y="13.6" width="7" height="7" rx="2" stroke="currentColor" stroke-width="1.6"/></svg>
+      <span>概览</span>
+    </button>
+    <button class="dock-item" data-nav="power" aria-label="充电">
+      <svg viewBox="0 0 24 24" fill="none"><path d="M13.2 2.8 5 13.4h5.2l-.8 7.8 8.6-10.8h-5.2l.4-7.6Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>
+      <span>充电</span>
+    </button>
+    <button class="dock-item" data-nav="features" aria-label="功能">
+      <svg viewBox="0 0 24 24" fill="none"><path d="M12 3 21 7.6 12 12.2 3 7.6 12 3Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="m3 12.4 9 4.6 9-4.6M3 16.9l9 4.6 9-4.6" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" opacity=".55"/></svg>
+      <span>功能</span>
+    </button>
+    <button class="dock-item" data-nav="logs" aria-label="日志">
+      <svg viewBox="0 0 24 24" fill="none"><path d="M5 5.5h14M5 12h14M5 18.5h9" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+      <span>日志</span>
+    </button>
+    <button class="dock-item" data-nav="settings" aria-label="设置">
+      <svg viewBox="0 0 24 24" fill="none"><path d="M4 7h9M17 7h3M4 17h3M11 17h9" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><circle cx="15" cy="7" r="2.1" stroke="currentColor" stroke-width="1.6"/><circle cx="9" cy="17" r="2.1" stroke="currentColor" stroke-width="1.6"/></svg>
+      <span>设置</span>
+    </button>
+  </nav>
+
+</div>
+
+<div class="toast" id="toast"></div>
+</body>
+</html>

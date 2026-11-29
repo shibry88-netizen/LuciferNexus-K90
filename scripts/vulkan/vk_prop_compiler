@@ -1,0 +1,116 @@
+# 若安装阶段已通过音量键选定版本（customize.sh 传入 VULKAN_VERSION），则直接采用
+if [ -n "$VULKAN_VERSION" ]; then
+    V_VER="$VULKAN_VERSION"
+else
+    V_VER="1.1"
+    if keytest "请选择是否启用 Vulkan 1.4 ?"; then
+        V_VER="1.4"
+    else
+        if keytest "请选择是否启用 Vulkan 1.3 ?"; then
+            V_VER="1.3"
+        else
+            if keytest "请选择是否启用 Vulkan 1.2 ?"; then
+                V_VER="1.2"
+            fi
+        fi
+    fi
+fi
+
+FALLBACK_MECH="true"
+ui_print " "
+# 若安装阶段已通过音量键选定回退机制（customize.sh 传入 VK_FALLBACK_MECH），则直接采用
+if [ -n "$VK_FALLBACK_MECH" ]; then
+    if [ "$VK_FALLBACK_MECH" = "1" ]; then
+        FALLBACK_MECH="true"
+    else
+        FALLBACK_MECH="false"
+    fi
+else
+    if keytest "是否关闭渲染回退机制？(新机型建议关闭以释放极致性能，老机型保留开启)"; then
+        FALLBACK_MECH="false"
+    fi
+fi
+
+LAYER_CACHING="false"
+case $SYSTEM_TYPE in "MIUI"|"HyperOS") LAYER_CACHING="true" ;; *) LAYER_CACHING="false" ;; esac
+
+ui_print "  [>] 正在编译 Vulkan 优化属性..."
+
+cat > $VULKAN_PROP_FILE <<EOF
+ro.hwui.use_vulkan=true
+debug.hwui.renderer=skiavk
+debug.renderengine.vulkan=true
+debug.hwui.vulkan_feature_level=$V_VER
+debug.sf.enable_layer_caching=$LAYER_CACHING
+ro.hwui.texture_cache_size=88
+ro.hwui.layer_cache_size=64
+debug.hwui.target_cpu_time_percent=70
+debug.hwui.vulkan.enable_dynamic_rendering=true
+debug.hwui.vulkan.synchronization2=true
+debug.hwui.vulkan.enable_descriptor_indexing=true
+debug.hwui.vulkan.auto_detect_features=true
+debug.hwui.vulkan.platform_optimized=true
+ro.surface_flinger.max_frame_buffer_acquired_buffers=3
+EOF
+
+PROP_XIAOMI="小米兼容性开关: 关"
+if [ "$SYSTEM_TYPE" = "HyperOS" ] || [ "$SYSTEM_TYPE" = "MIUI" ]; then
+    sed -i '/debug.sf.enable_layer_caching/d' $VULKAN_PROP_FILE
+    echo "debug.renderengine.backend=skiavk" >> $VULKAN_PROP_FILE
+    PROP_XIAOMI="小米兼容性开关: 开"
+fi
+
+if [ "$FALLBACK_MECH" = "true" ]; then
+    cat >> $VULKAN_PROP_FILE <<EOF
+debug.hwui.vulkan.legacy_mode=true
+debug.hwui.vulkan.1_1.compatible_mode=true
+debug.hwui.vulkan.force_basic_features=1
+debug.hwui.vulkan.robust_buffer_access=true
+debug.hwui.vulkan.fallback_to_legacy_pipeline=true
+debug.hwui.fallback_renderer=skiagl
+debug.hwui.initialize_gl_always=true
+EOF
+else
+    :
+fi
+
+if [ "$V_VER" = "1.4" ]; then
+    cat >> $VULKAN_PROP_FILE <<EOF
+debug.hwui.vulkan.host_image_copy=true
+debug.hwui.vulkan.dynamic_rendering_local_read=true
+debug.hwui.vulkan.pipeline_robustness=true
+debug.hwui.vulkan.maintenance6=true
+debug.hwui.vulkan.descriptor_heap=true
+debug.hwui.vulkan.fragment_shading_rate=true
+EOF
+fi
+
+if echo "$CPU_MODEL" | grep -qiE "SM|Snapdragon"; then
+    echo "debug.hwui.vulkan.adreno.prefer_buffer_bounds_check=1" >> $VULKAN_PROP_FILE
+    DEVICE_TYPE="骁龙"
+elif echo "$CPU_MODEL" | grep -qiE "MT|Dimensity"; then
+    echo "debug.hwui.vulkan.mali.prefer_split_fragment_descriptor_sets=1" >> $VULKAN_PROP_FILE
+    DEVICE_TYPE="天玑"
+else
+    DEVICE_TYPE="通用"
+fi
+
+PROP_FALLBACK="回退机制: 关"
+[ "$FALLBACK_MECH" = "true" ] && PROP_FALLBACK="回退机制: 开"
+
+# 写入 Vulkan 配置状态文件（供 WebUI 展示）
+if [ "$SYSTEM_TYPE" = "HyperOS" ] || [ "$SYSTEM_TYPE" = "MIUI" ]; then
+    XIAOMI_COMPAT="true"
+else
+    XIAOMI_COMPAT="false"
+fi
+cat > $VULKAN_CONFIG_FILE <<EOF
+vulkan_version=$V_VER
+system_type=$SYSTEM_TYPE
+device_type=$DEVICE_TYPE
+fallback_mech=$FALLBACK_MECH
+layer_caching=$LAYER_CACHING
+xiaomi_compat=$XIAOMI_COMPAT
+EOF
+
+ui_print "  [OK] 编译属性完成并已注入系统"

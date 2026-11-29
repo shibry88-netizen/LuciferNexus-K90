@@ -1,0 +1,364 @@
+{
+  "alias": {
+    "gpu_max_khz": "/sys/class/kgsl/kgsl-3d0/devfreq/max_freq",
+    "max_cpus_cpu7": "/sys/devices/system/cpu/cpu7/core_ctl/max_cpus",
+    "min_cpus_cpu7": "/sys/devices/system/cpu/cpu7/core_ctl/min_cpus",
+    "max_cpus_cpu5": "/sys/devices/system/cpu/cpu5/core_ctl/max_cpus",
+    "min_cpus_cpu5": "/sys/devices/system/cpu/cpu5/core_ctl/min_cpus",
+    "core_ctl_5": "/sys/devices/system/cpu/cpu5/core_ctl/enable",
+    "perfmgr_enable": "/sys/module/perfmgr/parameters/perfmgr_enable",
+    "cpu_min_5": "/sys/devices/system/cpu/cpufreq/policy5/scaling_min_freq",
+    "cpu_max_5": "/sys/devices/system/cpu/cpufreq/policy5/scaling_max_freq",
+    "sched_boost": "/proc/sys/walt/sched_boost",
+    "glk_disable": "/sys/module/migt/parameters/glk_disable",
+    "input_boost": "/proc/sys/walt/input_boost/sched_boost_on_input",
+    "sched_upmigrate": "/proc/sys/walt/sched_upmigrate",
+    "sched_downmigrate": "/proc/sys/walt/sched_downmigrate"
+  },
+  "features": {
+    "limiter": {
+      "ddr_boost": false,
+      "limiters": {
+        "p1": {
+          "cpus": [
+            { "max": 1574400, "min": 672000, "margins": "120" },
+            { "max": 1708800, "min": 960000, "margins": "160 1497600:100 1708800:60" },
+            { "max": 960000, "min": 844800, "margins": "160" },
+            { "max": 480000, "min": 480000, "margins": "60" }
+          ]
+        },
+        "p2": {
+          "cpus": [
+            { "max": 1574400, "min": 787200, "margins": "120" },
+            { "max": 1920000, "min": 960000, "margins": "160 1497600:100" },
+            { "max": 1920000, "min": 960000, "margins": "160 1497600:100" },
+            { "max": 1920000, "min": 902400, "margins": "160 1497600:100" }
+          ]
+        },
+        "p3": {
+          "cpus": [
+            { "max": 1804800, "min": 1017600, "margins": "100" },
+            { "max": 2246400, "min": 1708800, "margins": "240" },
+            { "max": 2246400, "min": 1708800, "margins": "240" },
+            { "max": 2361600, "min": 1804800, "margins": "240" }
+          ]
+        },
+        "p4": {
+          "cpus": [
+            { "max": 2112000, "min": 1689600, "margins": "200" },
+            { "max": 2841600, "min": 2246400, "margins": "240" },
+            { "max": 2745600, "min": 2246400, "margins": "240" },
+            { "max": 2956800, "min": 2246400, "margins": "320" }
+          ]
+        },
+        "inactive": {
+          "core_ctl": [3],
+          "cpus": [
+            { "max": 1190400, "min": 614400, "margins": "80" },
+            { "max": 1612800, "min": 556800, "margins": "100" },
+            { "max": 1612800, "min": 556800, "margins": "100" },
+            { "max": 1612800, "min": 614400, "margins": "80" }
+          ]
+        },
+        "idle": {
+          "core_ctl": [3],
+          "cpus": [
+            { "max": 1075200, "min": 480000, "margins": "60" },
+            { "max": 1401600, "min": 556800, "margins": "60" },
+            { "max": 1401600, "min": 556800, "margins": "60" },
+            { "max": 1382400, "min": 614400, "margins": "60" }
+          ]
+        }
+      }
+    }
+  },
+  "reset": [
+    ["@msm_reset"],
+    ["@governor", "walt"],
+    ["@preset", "limiter_off"],
+    ["$sched_upmigrate", "95 95 95"],
+    ["$sched_downmigrate", "85 85 85"],
+    ["/sys/devices/system/cpu/bus_dcvs/L3/boost_freq", "364800"],
+    ["/sys/devices/system/cpu/bus_dcvs/DDR/boost_freq", "547000"],
+    ["/sys/devices/system/cpu/bus_dcvs/L3/soc:qcom,memlat:l3:prime/max_freq", "1248000"],
+    ["/sys/devices/system/cpu/bus_dcvs/L3/soc:qcom,memlat:l3:gold/max_freq", "1248000"],
+    ["/sys/devices/system/cpu/bus_dcvs/L3/soc:qcom,memlat:l3:prime-compute/max_freq", "1248000"],
+    ["/sys/devices/system/cpu/bus_dcvs/L3/soc:qcom,memlat:l3:silver/max_freq", "1248000"],
+    ["/sys/devices/system/cpu/bus_dcvs/L3/soc:qcom,memlat:l3:prime/min_freq", "364800"],
+    ["/sys/devices/system/cpu/bus_dcvs/L3/soc:qcom,memlat:l3:gold/min_freq", "364800"],
+    ["/sys/devices/system/cpu/bus_dcvs/L3/soc:qcom,memlat:l3:prime-compute/min_freq", "364800"],
+    ["/sys/devices/system/cpu/bus_dcvs/L3/soc:qcom,memlat:l3:silver/min_freq", "364800"],
+    ["@values", "latency", "1000", "1000", "1000", "1000", "1000", "1000", "1000", "1000"]
+  ],
+  "presets": {
+    "latency": [
+      ["/sys/devices/system/cpu/cpufreq/policy0/walt/down_rate_limit_us"],
+      ["/sys/devices/system/cpu/cpufreq/policy0/walt/up_rate_limit_us"],
+      ["/sys/devices/system/cpu/cpufreq/policy2/walt/down_rate_limit_us"],
+      ["/sys/devices/system/cpu/cpufreq/policy2/walt/up_rate_limit_us"],
+      ["/sys/devices/system/cpu/cpufreq/policy5/walt/down_rate_limit_us"],
+      ["/sys/devices/system/cpu/cpufreq/policy5/walt/up_rate_limit_us"],
+      ["/sys/devices/system/cpu/cpufreq/policy7/walt/down_rate_limit_us"],
+      ["/sys/devices/system/cpu/cpufreq/policy7/walt/up_rate_limit_us"]
+    ],
+    "target_loads": [
+      ["/sys/devices/system/cpu/cpu0/cpufreq/walt/target_loads"],
+      ["/sys/devices/system/cpu/cpu2/cpufreq/walt/target_loads"],
+      ["/sys/devices/system/cpu/cpu5/cpufreq/walt/target_loads"],
+      ["/sys/devices/system/cpu/cpu7/cpufreq/walt/target_loads"]
+    ],
+    "memlat": [
+      ["/sys/devices/system/cpu/bus_dcvs/DDR/24091000.qcom,bwmon-ddr/decay_rate", "90"],
+      ["/sys/devices/system/cpu/bus_dcvs/DDR/24091000.qcom,bwmon-ddr/window_ms", "40"],
+      ["/sys/devices/system/cpu/bus_dcvs/DDR/24091000.qcom,bwmon-ddr/sample_ms", "4"],
+      ["/sys/devices/system/cpu/bus_dcvs/DDR/24091000.qcom,bwmon-ddr/max_freq", "#2736000"]
+    ],
+    "cpu7_on": [
+      ["$core_ctl_7", "1"],
+      ["$max_cpus_cpu7", "#1"],
+      ["$min_cpus_cpu7", "#1"],
+      ["$core_ctl_7", "#0"]
+    ],
+    "cpu7_off": [
+      ["$core_ctl_7", "1"],
+      ["$min_cpus_cpu7", "#0"],
+      ["$max_cpus_cpu7", "#0"]
+    ],
+    "cpu7_auto": [
+      ["$core_ctl_7", "1"],
+      ["$min_cpus_cpu7", "#0"],
+      ["$max_cpus_cpu7", "#1"]
+    ],
+    "cpu5_auto": [
+      ["$core_ctl_5", "1"],
+      ["$min_cpus_cpu5", "#0"],
+      ["$max_cpus_cpu5", "#2"]
+    ],
+    "limiter_off": [
+      ["/proc/game_opt/disable_cpufreq_limit", "#1"],
+      ["/sys/module/migt/parameters/glk_disable", "#1"],
+      ["/sys/module/perfmgr/parameters/perfmgr_enable", "#0"],
+      ["/sys/module/migt/parameters/glk_freq_limit_walt", "#0"]
+    ],
+    "limiter_on": [
+      ["/proc/game_opt/disable_cpufreq_limit", "0"],
+      ["/sys/module/migt/parameters/glk_disable", "0"]
+    ],
+    "common_active": [
+      ["@preset", "cpu7_on"]
+    ],
+    "common_inactive": [
+      ["@cpu_freqs_min", "307200", "499200", "499200", "480000"],
+      ["$sched_upmigrate", "95 95 95"],
+      ["$sched_downmigrate", "85 85 85"],
+      ["@values", "latency", "0", "3000", "0", "3000", "0", "3000", "0", "3000"],
+      ["/proc/sys/kernel/sched_conservative", "1"],
+      ["/sys/module/process_reclaim/parameters/enable_process_reclaim", "1"],
+      ["$sched_boost", "0"],
+      ["@hispeed_load", "90", "90", "90", "90"]
+    ],
+    "common_app": [
+      ["$perfmgr_enable", "0"],
+      ["@values", "latency", "0", "2000", "0", "2000", "0", "3000", "0", "3000"],
+      ["$mod_percent", "125"]
+    ],
+    "common_gaming": [
+      ["@preset", "common_active"],
+      ["@limiter", "NONE"],
+      ["@cpuset", "0-1", "0-6", "2-4", "0-4"],
+      ["/dev/cpuset/sf/cpus", "#2-6"],
+      ["$sched_upmigrate", "25 85 15"],
+      ["$sched_downmigrate", "15 70 5"],
+      ["$sched_boost", "0"],
+      ["$mod_percent", "100"],
+      ["@values", "latency", "1000", "1000", "1000", "1000", "1000", "1000", "1000", "1000"]
+    ],
+    "powersave_active": [
+      ["@cpuset", "0-1", "0-4", "2-4", "0-4"],
+      ["/dev/cpuset/sf/cpus", "#2-7"],
+      ["@preset", "cpu7_auto"],
+      ["@preset", "cpu5_auto"],
+      ["@preset", "common_active"],
+      ["@cpu_freqs_min", "#787200", "#614400", "499200", "480000"],
+      ["@target_loads",
+        "80 902400:90",
+        "85 960000:90 1612800:95",
+        "85 960000:90 1612800:95",
+        "85 902400:90 1593200:95"],
+      ["@hispeed_freq", "0", "0", "0", "0"],
+      ["@values", "latency", "3000", "1000", "3000", "1000", "3000", "1000", "3000", "1000"]
+    ],
+    "powersave_inactive": [
+      ["@cpuset", "0-1", "0-4", "2-4", "0-4"],
+      ["/dev/cpuset/sf/cpus", "#2-4"],
+      ["@preset", "cpu7_auto"],
+      ["@preset", "cpu5_auto"],
+      ["@preset", "common_inactive"],
+      ["@target_loads",
+        "85 902400:90",
+        "85 960000:90 1401600:95",
+        "85 729600:90 1401600:95",
+        "85 787200:90 1478400:95"],
+      ["@hispeed_freq", "0", "0", "0", "0"]
+    ],
+    "balance_active": [
+      ["@cpuset", "0-1", "0-4", "2-4", "0-4"],
+      ["/dev/cpuset/sf/cpus", "#2-7"],
+      ["@preset", "cpu7_auto"],
+      ["@preset", "cpu5_auto"],
+      ["@preset", "common_active"],
+      ["@cpu_freqs_min", "787200", "729600", "729600", "787200"],
+      ["@target_loads",
+        "80 1574400:90",
+        "80 1708800:85 2131200:90",
+        "80 1708800:85 2131200:90",
+        "80 1708800:85 2112000:90"],
+      ["@hispeed_freq", "0", "0", "0", "0"],
+      ["@values", "latency", "2000", "1000", "2000", "1000", "2000", "1000", "2000", "1000"]
+    ],
+    "balance_inactive": [
+      ["@cpuset", "0-1", "0-4", "2-4", "0-4"],
+      ["/dev/cpuset/sf/cpus", "#2-6"],
+      ["@preset", "cpu7_auto"],
+      ["@preset", "cpu5_auto"],
+      ["@preset", "common_inactive"],
+      ["@target_loads",
+        "85 1017600:90",
+        "85 960000:90 1612800:95",
+        "85 960000:90 1612800:95",
+        "85 902400:90 1478400:95"],
+      ["@hispeed_freq", "0", "729600", "729600", "787200"]
+    ],
+    "performance_active": [
+      ["@cpuset", "0-1", "0-6", "2-4", "0-4"],
+      ["/dev/cpuset/sf/cpus", "#2-7"],
+      ["@preset", "cpu7_auto"],
+      ["@preset", "cpu5_auto"],
+      ["@preset", "common_active"],
+      ["@cpu_freqs_min", "787200", "729600", "729600", "787200"],
+      ["@target_loads",
+        "80 1574400:90",
+        "80 1708800:85 2131200:90",
+        "80 1708800:85 2131200:90",
+        "80 1708800:85 2112000:90"],
+      ["@hispeed_freq", "0", "1075200", "1075200", "1017600"],
+      ["@values", "latency", "1500", "1000", "1500", "1000", "1500", "1000", "1500", "1000"]
+    ],
+    "performance_inactive": [
+      ["@cpuset", "0-1", "0-6", "2-4", "0-4"],
+      ["/dev/cpuset/sf/cpus", "#2-7"],
+      ["@preset", "cpu7_auto"],
+      ["@preset", "cpu5_auto"],
+      ["@preset", "common_inactive"],
+      ["@target_loads",
+        "85 1017600:90",
+        "83 960000:85 1708800:90",
+        "83 960000:85 1708800:90",
+        "83 902400:85 1708800:90"],
+      ["@hispeed_freq", "0", "844800", "844800", "844800"]
+    ],
+    "fast_active": [
+      ["@cpuset", "0-1", "0-6", "2-4", "0-4"],
+      ["/dev/cpuset/sf/cpus", "#2-7"],
+      ["@preset", "cpu7_auto"],
+      ["@preset", "cpu5_auto"],
+      ["@preset", "common_active"],
+      ["@cpu_freqs_min", "787200", "729600", "729600", "787200"],
+      ["@target_loads",
+        "80 1689600:85",
+        "80 2131200:85",
+        "80 2131200:85",
+        "80 2112000:85"],
+      ["@hispeed_freq", "0", "1574400", "1574400", "1574400"],
+      ["@values", "latency", "1200", "1000", "1200", "1000", "1200", "1000", "1200", "1000"]
+    ],
+    "fast_inactive": [
+      ["@cpuset", "0-1", "0-6", "2-4", "0-4"],
+      ["/dev/cpuset/sf/cpus", "#2-7"],
+      ["@preset", "cpu7_auto"],
+      ["@preset", "cpu5_auto"],
+      ["@preset", "common_inactive"],
+      ["@target_loads",
+        "85 1689600:90",
+        "83 1708800:87 2131200:95",
+        "83 1708800:87 2131200:95",
+        "83 1708800:87 2112000:95"],
+      ["@hispeed_freq", "0", "844800", "844800", "844800"]
+    ]
+  },
+  "schemes": {
+    "powersave": {
+      "call": [
+        ["/sys/devices/system/cpu/cpufreq/boost", "0"]
+      ],
+      "app": [
+        ["@preset", "common_app"],
+        ["@cpu_freqs_max", "1689600", "#1920000", "614400", "480000"],
+        ["@preset", "powersave_active"]
+      ],
+      "game": [
+        ["@preset", "common_gaming"],
+        ["@preset", "limiter_on"],
+        ["@hispeed_freq", "480000", "480000", "480000", "480000"]
+      ]
+    },
+    "balance": {
+      "app": [
+        ["@preset", "common_app"],
+        ["@cpu_freqs_max", "1804800", "#2246400", "#2246400", "#2476800"],
+        ["@preset", "balance_active"]
+      ],
+      "game": [
+        ["@preset", "common_gaming"],
+        ["@preset", "limiter_on"],
+        ["@hispeed_freq", "0", "960000", "1113600", "1171200"]
+      ]
+    },
+    "performance": {
+      "app": [
+        ["@preset", "common_app"],
+        ["@cpu_freqs_max", "#1804800", "#2515200", "#2515200", "#2803200"],
+        ["@preset", "performance_active"]
+      ],
+      "game": [
+        ["@preset", "common_gaming"],
+        ["@preset", "limiter_off"],
+        ["@hispeed_freq", "1017600", "1497600", "1497600", "1478400"]
+      ]
+    },
+    "fast": {
+      "app": [
+        ["@preset", "common_app"],
+        ["@cpu_freqs_max", "#1804800", "#2841600", "#2841600", "#2995200"],
+        ["@preset", "fast_active"]
+      ],
+      "game": [
+        ["@preset", "common_gaming"],
+        ["@preset", "limiter_off"],
+        ["@hispeed_freq", "1574400", "1708800", "1708800", "1708800"]
+      ]
+    }
+  },
+  "apps": [
+    {
+      "friendly": "白名单",
+      "packages": [
+        "com.termux",
+        "xyz.chatboxapp.chatbox",
+        "com.danemadsen.maid",
+        "com.freakurl.apps.ollama",
+        "io.github.xororz.localdream"
+      ],
+      "import": "_WhiteList.json"
+    },
+    { "friendly": "相机", "packages": ["Camera"], "import": "_Camera.json" },
+    { "friendly": "All", "packages": ["*"], "import": "_Apps.json" }
+  ],
+  "games": [
+    {
+      "friendly": "Games",
+      "packages": ["*"],
+      "import": "_Games.json"
+    }
+  ]
+}
