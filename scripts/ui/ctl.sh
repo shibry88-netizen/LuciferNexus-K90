@@ -6,6 +6,10 @@
 #    status            引擎与设备状态（KEY:VALUE 行）
 #    batt              电池 / 旁路状态（KEY:VALUE 行）
 #    bypass on|off     旁路供电开关
+#    charge status     充电协议 / 功率诊断（KEY:VALUE 行）
+#    charge fast on|off 亮屏快充（解除有线温控降档）
+#    charge gear <n>   厂商充电档位（越大越保守）
+#    charge probe      导出全部充电节点，用于协议排查
 #    start | stop      启停线程调度引擎
 #    restart           重启引擎 + 温控守护
 #    feat-list         功能状态列表
@@ -20,10 +24,28 @@
 SELF="$0"
 case "$SELF" in
     /*) ;;
-    *) SELF="$PWD/$SELF" ;;
+    *) SELF="${PWD:-.}/$SELF" ;;
 esac
 UI_DIR="${SELF%/*}"
 MODDIR="${UI_DIR%/scripts/ui}"
+
+# ── MODDIR 健壮性 ────────────────────────────────────────────
+# WebUI 执行桥在部分管理器（mksh + su -c）下 $0/$PWD 不可靠，推导出的
+# MODDIR 可能为空或错路径，进而导致 $MODDIR/scripts/** 全部找不到
+# （表现为"功能点了没反应 / 当前机型未知 / 模板不可写"）。
+# 以 module.prop 为锚点依次探测候选路径，任一命中即采用。
+_mod_ok() { [ -n "$1" ] && [ -f "$1/module.prop" ]; }
+if ! _mod_ok "$MODDIR"; then
+    for _c in \
+        /data/adb/modules/LuciferNexus \
+        /data/adb/modules_update/LuciferNexus \
+        "$UI_DIR/.." \
+        "$UI_DIR/../.." ; do
+        if _mod_ok "$_c"; then MODDIR="$_c"; break; fi
+    done
+fi
+# 仍无效则回落到前端约定的固定路径，保证后续拼接至少方向正确
+_mod_ok "$MODDIR" || MODDIR="/data/adb/modules/LuciferNexus"
 
 # ── 外部数据目录 ──────────────────────────────────────────────
 # 配置与状态放在模块目录之外，覆盖安装 / 升级不会丢失。
@@ -202,6 +224,151 @@ do_bypass() {
     esac
 }
 
+# ── charge：充电协议诊断 / 亮屏快充 / 厂商档位 ────────────────
+# 参考社区方案（chg_thermal_42c、MiFastCharge、FreePPS）的实测结论：
+#   · 小米 HyperOS 的充电策略由 /sys/class/xm_power/charger/charger_thermal 下的
+#     厂商节点接管，直接写 battery/current_now 一类的限流会被驱动立刻改回。
+#   · wired_thermal_remove = 1 解除有线充电的温控降档（亮屏/高温不再强制掉功率）。
+#   · wired_ctrl_limit 是厂商充电档位，数值越大越保守，范围因机型而异。
+# 本实现只做「解除降档 + 档位步进」，不硬写电流，避免过流风险；默认关闭。
+CHG_CONF="$CONF_DIR/charge.conf"
+
+chg_get() {
+    local k="$1" d="$2" ln v=""
+    if [ -f "$CHG_CONF" ]; then
+        while IFS= read -r ln || [ -n "$ln" ]; do
+            case "$ln" in "$k="*) v="${ln#*=}" ;; esac
+        done < "$CHG_CONF"
+    fi
+    printf '%s' "${v:-$d}"
+}
+
+chg_set() {
+    local k="$1" v="$2" fast gear ln f2="" g2=""
+    fast=$(chg_get fast_charge 0)
+    gear=$(chg_get gear 0)
+    [ "$k" = fast_charge ] && fast="$v"
+    [ "$k" = gear ] && gear="$v"
+    mkdir -p "$CONF_DIR" 2>/dev/null
+    printf 'fast_charge=%s\ngear=%s\n' "$fast" "$gear" > "$CHG_CONF" 2>/dev/null || return 1
+    [ -f "$CHG_CONF" ] || return 1
+    while IFS= read -r ln || [ -n "$ln" ]; do
+        case "$ln" in
+            fast_charge=*) f2="${ln#*=}" ;;
+            gear=*)        g2="${ln#*=}" ;;
+        esac
+    done < "$CHG_CONF"
+    [ "$f2" = "$fast" ] && [ "$g2" = "$gear" ]
+}
+
+do_charge() {
+    local op="${2:-status}"
+    local b=/sys/class/power_supply/battery
+    local u=/sys/class/power_supply/usb
+    local xm=/sys/class/xm_power/charger/charger_thermal
+    case "$op" in
+        status)
+            local s l c v t f ue ur pd cc rt tr gear fast xmp
+            s=$(cat "$b/status" 2>/dev/null)
+            l=$(cat "$b/capacity" 2>/dev/null)
+            c=$(cat "$b/current_now" 2>/dev/null)
+            [ -z "$c" ] && c=$(cat /sys/class/power_supply/bms/current_now 2>/dev/null)
+            v=$(cat "$b/voltage_now" 2>/dev/null)
+            [ -z "$v" ] && v=$(cat /sys/class/power_supply/bms/voltage_now 2>/dev/null)
+            t=$(cat "$b/temp" 2>/dev/null)
+            f=$(cat "$b/charge_full" 2>/dev/null)
+            [ -z "$f" ] && f=$(cat "$b/charge_full_design" 2>/dev/null)
+            ue=$(cat "$u/online" 2>/dev/null)
+            ur=$(cat "$u/current_now" 2>/dev/null)
+            pd=$(cat "$u/pd_active" 2>/dev/null)
+            cc=$(cat "$u/typec_cc_orientation" 2>/dev/null)
+            rt=$(cat "$u/real_type" 2>/dev/null)
+            [ -z "$rt" ] && rt=$(cat "$u/type" 2>/dev/null)
+            tr=$(cat "$xm/wired_thermal_remove" 2>/dev/null)
+            gear=$(cat "$xm/wired_ctrl_limit" 2>/dev/null)
+            fast=$(chg_get fast_charge 0)
+            [ -d "$xm" ] && xmp=1 || xmp=0
+            local bp=0 bpo
+            if [ -f "$MVT_SCRIPT" ]; then
+                bpo=$(sh "$MVT_SCRIPT" query-bypass 2>/dev/null)
+                case "$bpo" in *1*) bp=1 ;; *) bp=0 ;; esac
+            fi
+            echo "S:${s}"
+            echo "L:${l}"
+            echo "C:${c}"
+            echo "V:${v}"
+            echo "T:${t}"
+            echo "F:${f}"
+            echo "USB_ON:${ue}"
+            echo "USB_CUR:${ur}"
+            echo "USB_TYPE:${rt}"
+            echo "PD:${pd}"
+            echo "CC:${cc}"
+            echo "XM:${xmp}"
+            echo "TR:${tr}"
+            echo "GEAR:${gear}"
+            echo "FAST:${fast}"
+            echo "GEAR_SAVED:$(chg_get gear 0)"
+            echo "BP:${bp}"
+            ;;
+        fast)
+            local v="${3:-}"
+            case "$v" in on|off) ;; *) echo "ERR:arg"; return 1 ;; esac
+            local tv=0; [ "$v" = "on" ] && tv=1
+            if [ ! -e "$xm/wired_thermal_remove" ]; then
+                echo "ERR:no-xm-node"; return 1
+            fi
+            chg_set fast_charge "$tv" || { echo "ERR:write-cfg"; return 1; }
+            printf '%s' "$tv" > "$xm/wired_thermal_remove" 2>/dev/null
+            local chk
+            chk=$(cat "$xm/wired_thermal_remove" 2>/dev/null)
+            if [ "$chk" = "$tv" ]; then
+                [ "$tv" = 1 ] && log charge WARN "WebUI 开启亮屏快充（已解除有线温控降档）"
+                [ "$tv" = 0 ] && log charge INFO "WebUI 关闭亮屏快充（交回官方温控）"
+                echo "OK:fast-$v"
+            else
+                echo "ERR:node-reject"
+            fi
+            ;;
+        gear)
+            local v="${3:-}"
+            [ -n "$v" ] || { echo "ERR:arg"; return 1; }
+            case "$v" in *[!0-9]*) echo "ERR:arg"; return 1 ;; esac
+            [ "$v" -ge 0 ] && [ "$v" -le 40 ] || { echo "ERR:range"; return 1; }
+            if [ ! -e "$xm/wired_ctrl_limit" ]; then
+                echo "ERR:no-xm-node"; return 1
+            fi
+            printf '%s' "$v" > "$xm/wired_ctrl_limit" 2>/dev/null
+            local chk
+            chk=$(cat "$xm/wired_ctrl_limit" 2>/dev/null)
+            if [ "$chk" = "$v" ]; then
+                chg_set gear "$v"
+                log charge INFO "WebUI 充电档位 -> $v"
+                echo "OK:gear-$v"
+            else
+                echo "ERR:node-reject"
+            fi
+            ;;
+        probe)
+            # 逐节点导出，用于「识别不到协议」时定位握手停在哪一层
+            local p n
+            for p in "$b"/* "$u"/*; do
+                [ -f "$p" ] || continue
+                n="${p%/*}"; n="$(printf '%s' "${n##*/}")"
+                echo "${n}.$(printf '%s' "${p##*/}")=$(cat "$p" 2>/dev/null)"
+            done
+            for p in "$xm"/*; do
+                [ -f "$p" ] || continue
+                echo "xm.$(printf '%s' "${p##*/}")=$(cat "$p" 2>/dev/null)"
+            done
+            [ -d "$xm" ] && echo "XM_PRESENT=1" || echo "XM_PRESENT=0"
+            ;;
+        *)
+            echo "ERR:usage charge status|fast on|off|gear <n>|probe"
+            ;;
+    esac
+}
+
 # ── 引擎启停 ──
 do_start() {
     feature_enabled nexus-core || { echo "ERR:线程调度已被停用"; return 1; }
@@ -351,6 +518,8 @@ do_selftest() {
     echo "ENGINE:$([ -n "$(find_core_bin)" ] && echo 1 || echo 0)"
     echo "CONF:$([ -f "$CONFIG_FILE" ] && echo 1 || echo 0)"
     echo "MVT:$([ -f "$MVT_SCRIPT" ] && echo 1 || echo 0)"
+    echo "FPS:$([ -f "$MODDIR/scripts/game/fps_unlock.sh" ] && echo 1 || echo 0)"
+    echo "FPSTPL:$([ -f "$MODDIR/scripts/game/fps_config.conf" ] && echo 1 || echo 0)"
     echo "LOGDIR:$([ -d "$LOG_DIR" ] && echo 1 || echo 0)"
     echo "STATE:$([ -f "$FSTATE" ] && echo 1 || echo 0)"
     echo "EXTDIR:$([ -d "$CONF_DIR" ] && echo 1 || echo 0)"
@@ -546,31 +715,146 @@ do_thermal() {
 }
 
 # ── 游戏帧率解锁 ──
+# ── 游戏帧率：内联兜底（不依赖 fps_unlock.sh 是否存在）────────
+# 执行桥路径异常 / 模块更新未完成时，$MODDIR/scripts/game/fps_unlock.sh 可能
+# 找不到，原实现会整条链路哑掉（= "当前机型未知 / 写入失败"）。
+# 这里用纯 shell 实现最小闭环：读配置 / 写配置 / resetprop 伪装。
+GFPS_SPOOF_MODEL="2604FRK1EC"
+GFPS_SPOOF_MARKET="REDMI K90 Ultra"
+GFPS_SPOOF_DEVICE="warsaw"
+
+_gfps_read_env() {
+    local conf="$CONF_DIR/game_fps.conf" ln u=1 s=0
+    if [ -f "$conf" ]; then
+        while IFS= read -r ln || [ -n "$ln" ]; do
+            case "$ln" in
+                fps_unlock=*) case "${ln#fps_unlock=}" in 0|1) u="${ln#fps_unlock=}" ;; esac ;;
+                fps_spoof=*)  case "${ln#fps_spoof=}"  in 0|1) s="${ln#fps_spoof=}"  ;; esac ;;
+            esac
+        done < "$conf"
+    fi
+    printf '%s %s' "$u" "$s"
+}
+
+_gfps_write() {
+    local k="$1" v="$2" conf="$CONF_DIR/game_fps.conf" env u s ln chk=""
+    env=$(_gfps_read_env); u=${env% *}; s=${env#* }
+    [ "$k" = fps_unlock ] && u="$v"
+    [ "$k" = fps_spoof ]  && s="$v"
+    mkdir -p "$CONF_DIR" 2>/dev/null
+    printf '# game fps config\nfps_unlock=%s\nfps_spoof=%s\n' "$u" "$s" > "$conf" 2>/dev/null || return 1
+    [ -f "$conf" ] || return 1
+    while IFS= read -r ln || [ -n "$ln" ]; do
+        case "$ln" in "${k}="*) chk="${ln#*=}" ;; esac
+    done < "$conf"
+    [ "$chk" = "$v" ]
+}
+
+_gfps_inline_status() {
+    local env u s model refresh
+    env=$(_gfps_read_env); u=${env% *}; s=${env#* }
+    model=$(getprop ro.product.model 2>/dev/null)
+    [ -n "$model" ] || model="未知"
+    refresh=$(settings get system peak_refresh_rate 2>/dev/null)
+    echo "ENABLED:${u}"
+    echo "SPOOF_CFG:${s}"
+    echo "SPOOF_ON:0"
+    echo "SPOOF_MODEL:${GFPS_SPOOF_MARKET} (${GFPS_SPOOF_MODEL})"
+    echo "MODEL:${model}"
+    echo "REFRESH:${refresh}"
+    echo "INI_COUNT:0"
+    echo "GAME_RUNNING:$(pgrep -f com.tencent.tmgp.pubgmhd >/dev/null 2>&1 && echo 1 || echo 0)"
+}
+
+_gfps_inline_spoof_on() {
+    local orig="$CONF_DIR/game_props_orig.conf"
+    if [ ! -f "$orig" ]; then
+        {
+            echo "ro.product.model=$(getprop ro.product.model)"
+            echo "ro.product.marketname=$(getprop ro.product.marketname)"
+            echo "ro.product.device=$(getprop ro.product.device)"
+            echo "ro.product.name=$(getprop ro.product.name)"
+        } > "$orig" 2>/dev/null
+    fi
+    resetprop ro.product.model "$GFPS_SPOOF_MODEL" 2>/dev/null
+    resetprop ro.product.marketname "$GFPS_SPOOF_MARKET" 2>/dev/null
+    resetprop ro.product.device "$GFPS_SPOOF_DEVICE" 2>/dev/null
+    resetprop ro.product.name "$GFPS_SPOOF_DEVICE" 2>/dev/null
+}
+
+_gfps_inline_spoof_off() {
+    local orig="$CONF_DIR/game_props_orig.conf" ln p v
+    [ -f "$orig" ] || return 0
+    while IFS= read -r ln || [ -n "$ln" ]; do
+        case "$ln" in
+            ro.product.*)
+                p="${ln%%=*}"; v="${ln#*=}"
+                [ -n "$v" ] && resetprop "$p" "$v" 2>/dev/null
+                ;;
+        esac
+    done < "$orig"
+}
+
 do_gamefps() {
     local op="${2:-get}"
     local FPS="$MODDIR/scripts/game/fps_unlock.sh"
-    local CONF="$MODDIR/scripts/game/fps_config.conf"
+    local CONF="$CONF_DIR/game_fps.conf"
+    local TPL="$MODDIR/scripts/game/fps_config.conf"
+    local have_fps=0; [ -f "$FPS" ] && have_fps=1
     case "$op" in
         get)
-            sh "$FPS" status 2>/dev/null
+            local out=""
+            [ "$have_fps" = 1 ] && out=$(sh "$FPS" status 2>/dev/null)
+            if [ -n "$out" ]; then echo "$out"; else _gfps_inline_status; fi
             ;;
         on|off)
             local v=1; [ "$op" = "off" ] && v=0
-            sed -i "s/^fps_unlock=.*/fps_unlock=$v/" "$CONF" 2>/dev/null
-            if [ "$v" = "1" ]; then sh "$FPS" apply >/dev/null 2>&1; else sh "$FPS" restore >/dev/null 2>&1; fi
-            log game INFO "WebUI 帧率解锁 -> $op"
-            echo "OK:$op"
+            local w="" ok=0
+            [ "$have_fps" = 1 ] && w=$(sh "$FPS" set fps_unlock "$v" 2>/dev/null)
+            case "$w" in OK:*) ok=1 ;; esac
+            [ "$ok" = 1 ] || { _gfps_write fps_unlock "$v" && ok=1; }
+            if [ "$ok" = 1 ]; then
+                if [ "$have_fps" = 1 ]; then
+                    if [ "$v" = 1 ]; then sh "$FPS" apply >/dev/null 2>&1; else sh "$FPS" restore >/dev/null 2>&1; fi
+                fi
+                log game INFO "WebUI 帧率解锁 -> $op"
+                echo "OK:$op"
+            else
+                log game WARN "帧率解锁开关写入失败 ($CONF)"
+                echo "ERR:write-failed MODDIR=$MODDIR FPS=$have_fps TPL=$([ -f "$TPL" ] && echo 1 || echo 0) DIR=$([ -w "$CONF_DIR" ] && echo 1 || echo 0)"
+            fi
             ;;
         spoof)
             local v="${3:-}"
             case "$v" in on) v=1 ;; off) v=0 ;; *) echo "ERR:arg"; return 1 ;; esac
-            sed -i "s/^fps_spoof=.*/fps_spoof=$v/" "$CONF" 2>/dev/null
-            if [ "$v" = "0" ]; then sh "$FPS" spoof-off >/dev/null 2>&1; fi
-            log game INFO "WebUI 机型伪装 -> $v"
-            echo "OK:spoof-$v"
+            local w="" ok=0
+            [ "$have_fps" = 1 ] && w=$(sh "$FPS" set fps_spoof "$v" 2>/dev/null)
+            case "$w" in OK:*) ok=1 ;; esac
+            [ "$ok" = 1 ] || { _gfps_write fps_spoof "$v" && ok=1; }
+            if [ "$ok" = 1 ]; then
+                if [ "$v" = 0 ]; then
+                    [ "$have_fps" = 1 ] && sh "$FPS" spoof-off >/dev/null 2>&1
+                    _gfps_inline_spoof_off
+                    pkill -f "[f]ps_unlock.sh watch" 2>/dev/null
+                else
+                    # 关键：立即伪装。和平精英在启动瞬间就读取 ro.product.model 决定
+                    # 帧率档位，等检测到进程再伪装来不及 —— 必须常驻。
+                    if [ "$have_fps" = 1 ]; then
+                        sh "$FPS" spoof-on >/dev/null 2>&1
+                        sh "$FPS" start-watch >/dev/null 2>&1
+                    else
+                        _gfps_inline_spoof_on
+                    fi
+                fi
+                log game INFO "WebUI 机型伪装 -> $v"
+                echo "OK:spoof-$v"
+            else
+                log game WARN "机型伪装开关写入失败 ($CONF)"
+                echo "ERR:write-failed MODDIR=$MODDIR FPS=$have_fps TPL=$([ -f "$TPL" ] && echo 1 || echo 0) DIR=$([ -w "$CONF_DIR" ] && echo 1 || echo 0)"
+            fi
             ;;
         apply)
-            sh "$FPS" apply >/dev/null 2>&1
+            [ "$have_fps" = 1 ] && sh "$FPS" apply >/dev/null 2>&1
             echo "OK:applied"
             ;;
         *)
@@ -593,6 +877,7 @@ case "$1" in
     status)      do_status ;;
     batt)        do_batt ;;
     bypass)      do_bypass "$@" ;;
+    charge)      do_charge "$@" ;;
     start)       do_start ;;
     stop)        do_stop ;;
     restart)     do_restart ;;

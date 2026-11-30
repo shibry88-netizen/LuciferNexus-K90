@@ -285,7 +285,9 @@ watchdog_uiboost() {
 start_gamefps() {
     local script="$MODDIR/scripts/game/fps_unlock.sh"
     [ -f "$script" ] || return 0
-    local conf="$MODDIR/scripts/game/fps_config.conf"
+    # 配置已外置，直接用固定路径，避免依赖子脚本输出
+    local conf="$CONF_DIR/game_fps.conf"
+    [ -f "$conf" ] || conf="$MODDIR/scripts/game/fps_config.conf"
     local enabled=$(read_switch "$conf" "1" "fps_unlock")
     local spoof=$(read_switch "$conf" "0" "fps_spoof")
     if [ "$enabled" != "1" ]; then
@@ -295,20 +297,25 @@ start_gamefps() {
     sh "$script" apply >/dev/null 2>&1
     nexus_log "service" "OK" "游戏帧率解锁已应用 (机型伪装=$spoof)"
     if [ "$spoof" = "1" ]; then
-        pkill -f "[f]ps_unlock.sh watch" 2>/dev/null
-        nohup sh "$script" watch >/dev/null 2>&1 &
-        nexus_log "service" "OK" "机型伪装守护已启动"
+        # 开机即刻伪装并常驻：游戏冷启动瞬间就读取机型决定帧率档位，
+        # 等检测到进程再伪装已经来不及。
+        sh "$script" spoof-on >/dev/null 2>&1
+        sh "$script" start-watch >/dev/null 2>&1
+        nexus_log "service" "OK" "机型伪装已启用并常驻"
     fi
 }
 
 watchdog_gamefps() {
-    local conf="$MODDIR/scripts/game/fps_config.conf"
-    [ -f "$conf" ] || return 0
+    local script="$MODDIR/scripts/game/fps_unlock.sh"
+    [ -f "$script" ] || return 0
+    local conf
+    conf=$(sh "$script" confpath 2>/dev/null | tail -1)
+    [ -n "$conf" ] || conf="$MODDIR/scripts/game/fps_config.conf"
     local enabled=$(read_switch "$conf" "1" "fps_unlock")
     local spoof=$(read_switch "$conf" "0" "fps_spoof")
     [ "$enabled" = "1" ] || return 0
     if [ "$spoof" = "1" ] && ! pgrep -f "[f]ps_unlock.sh watch" >/dev/null 2>&1; then
-        nohup sh "$MODDIR/scripts/game/fps_unlock.sh" watch >/dev/null 2>&1 &
+        sh "$script" start-watch >/dev/null 2>&1
         nexus_log "service" "INFO" "机型伪装守护已重新拉起"
     fi
 }
@@ -994,6 +1001,18 @@ update_module_prop() {
 
 # ===================== 主流程 =====================
 
+start_charge() {
+    local conf="$CONF_DIR/charge.conf"
+    [ -f "$conf" ] || return 0
+    local fast
+    fast=$(read_switch "$conf" "0" "fast_charge")
+    [ "$fast" = "1" ] || return 0
+    local node=/sys/class/xm_power/charger/charger_thermal/wired_thermal_remove
+    [ -w "$node" ] || return 0
+    printf '1' > "$node" 2>/dev/null
+    nexus_log "service" "WARN" "开机恢复亮屏快充（已解除有线温控降档）"
+}
+
 main() {
     # ── 启动横幅：用分隔线区分每次启动，便于从日志快速定位一次完整启动 ──
     nexus_log "service" "INFO" "=============================================="
@@ -1145,6 +1164,7 @@ main() {
 
     # 10. 游戏帧率解锁（和平精英等）
     start_gamefps
+    start_charge
 
     # 11. UI 流畅度优化 (UIboots)
     start_uiboost

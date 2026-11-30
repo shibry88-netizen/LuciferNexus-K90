@@ -185,9 +185,10 @@
   }
 
   function loadTheme() {
-    var mode = 'light';
-    try { mode = localStorage.getItem(LS_THEME) || 'light'; } catch (e) {}
-    if (mode !== 'light' && mode !== 'dark' && mode !== 'auto') mode = 'light';
+    // 默认暗色：这套界面按工业仪表盘的暗底设计，浅色为备选
+    var mode = 'dark';
+    try { mode = localStorage.getItem(LS_THEME) || 'dark'; } catch (e) {}
+    if (mode !== 'light' && mode !== 'dark' && mode !== 'auto') mode = 'dark';
     applyTheme(mode);
     return mode;
   }
@@ -314,6 +315,7 @@
       var hero = $('hero-card');
       if (hero) hero.setAttribute('data-state', running ? 'on' : 'off');
       setEnginePill(true, running ? '运行中' : '未运行');
+      setText($('hero-engine'), running ? 'RUN' : 'IDLE');
       setText($('hero-state'), running ? '引擎已就绪' : '引擎未运行');
       setText($('hero-note'), running
         ? '线程亲和性与优先级策略持续生效'
@@ -370,10 +372,23 @@
   }
 
   /* ─────────── 充电页 ─────────── */
+  // USB 充电协议枚举（高通 pmic 常见 real_type 取值）
+  var PROTO_NAME = {
+    SDP: 'USB 标准', DCP: 'DCP', OCP: 'OCP', CDP: 'CDP',
+    PD: 'USB PD', PD_PPS: 'PD PPS', PPS: 'PD PPS',
+    HVDCP: 'QC 高压', HVDCP2: 'QC 2.0', HVDCP3: 'QC 3.0',
+    QC2: 'QC 2.0', QC3: 'QC 3.0', Unknown: '未知', None: '无'
+  };
+
+  function protoLabel(t) {
+    var k = String(t || '').trim();
+    return PROTO_NAME[k] || k || '未连接';
+  }
+
   function refreshPower() {
-    return ctl('batt').then(function (r) {
-      var m = parseKV(r.out || '');
+    return ctl('charge status').then(function (r) {
       if (!r.out) return;
+      var m = kv(r.out);
 
       var status = (m.S || '').trim();
       var level = num(m.L, -1);
@@ -389,15 +404,10 @@
       var watt = curA * volV;
 
       var charging = (status === 'Charging' || status === 'Full');
-      var connected = !!status && status !== 'Discharging' && status !== 'Unknown';
+      var connected = (m.USB_ON === '1') || (!!status && status !== 'Discharging' && status !== 'Unknown');
 
       var pct = level >= 0 ? Math.min(100, level) : 0;
       setText($('bat-pct'), level >= 0 ? String(Math.round(pct)) : '--');
-      var ring = $('ring-fill');
-      if (ring) {
-        var C = 2 * Math.PI * 54;
-        ring.style.strokeDashoffset = String(C * (1 - pct / 100));
-      }
       var barFill = $('bat-bar-fill');
       if (barFill) barFill.style.width = pct + '%';
 
@@ -416,9 +426,47 @@
         : (connected ? '已连接电源，未处于充电状态' : '当前使用电池供电'));
 
       setText($('m-watt'), watt > 0.05 ? watt.toFixed(1) : '--');
-      setText($('m-current'), cur > 0 ? (curA >= 1 ? curA.toFixed(2) : Math.round(curA * 1000) + 'm') : '--');
+      setText($('m-current'), curA > 0 ? (curA >= 1 ? curA.toFixed(2) : Math.round(curA * 1000) + 'm') : '--');
       setText($('m-voltage'), volV > 0 ? volV.toFixed(2) : '--');
       setText($('m-temp'), tempC > 0 ? tempC.toFixed(1) : '--');
+
+      /* —— 协议识别 —— */
+      var rt = (m.USB_TYPE || '').trim();
+      var pd = (m.PD || '').trim();
+      var badge = $('chg-proto');
+      var detail = $('chg-proto-detail');
+      var name = protoLabel(rt);
+      var bstate = '0';
+      var dtext = '插入充电器后读取握手结果';
+
+      if (connected) {
+        var pps = /PPS/i.test(rt);
+        var highW = watt >= 20;
+        if (pps) { name = 'PD PPS'; bstate = '1'; dtext = '公版 PPS 已协商 · ' + volV.toFixed(1) + 'V / ' + curA.toFixed(1) + 'A'; }
+        else if (highW && (pd === '1' || /HVDCP|QC/i.test(rt))) {
+          bstate = '1';
+          dtext = '快充已握手 · ' + volV.toFixed(1) + 'V / ' + curA.toFixed(1) + 'A';
+        } else if (highW) {
+          bstate = '1';
+          name = '私有快充';
+          dtext = '高功率输入 · 厂商协议工作正常';
+        } else if (watt > 0.5) {
+          bstate = 'warn';
+          dtext = '仅 ' + watt.toFixed(1) + 'W · 未进入快充，检查线材、充电器与接口';
+        } else {
+          dtext = '已连接但未取电，可能处于旁路或限流状态';
+        }
+      }
+      if (badge) {
+        badge.textContent = connected ? name : '未连接';
+        badge.setAttribute('data-on', bstate);
+      }
+      if (detail) detail.textContent = dtext;
+
+      setText($('chg-usb'), m.USB_ON === '1' ? '已连接' : (connected ? '未知' : '未连接'));
+      setText($('chg-pd'), pd === '1' ? '已协商' : (connected ? '未协商' : '--'));
+      setText($('chg-cc'), m.CC === '1' ? '正插' : (m.CC === '0' ? '反插' : '--'));
+      setText($('chg-xm'), m.XM === '1' ? '可用' : '缺失');
 
       if (full > 0) {
         var mAh = full > 100000 ? Math.round(full / 1000) : Math.round(full);
@@ -427,8 +475,65 @@
         setText($('bat-capacity'), '--');
       }
 
+      var gearEl = $('gear-value');
+      if (gearEl) gearEl.textContent = (m.GEAR && /^\d+$/.test(m.GEAR)) ? m.GEAR : '—';
+
+      var fsw = $('fast-switch');
+      if (fsw && !fsw.dataset.busy) fsw.checked = (m.FAST || '0').trim() === '1';
+
       var sw = $('bypass-switch');
       if (sw && !sw.dataset.busy) sw.checked = (m.BP || '0').trim() === '1';
+    });
+  }
+
+  function toggleFastCharge(on) {
+    var sw = $('fast-switch');
+    if (sw) sw.dataset.busy = '1';
+    ctl('charge fast ' + (on ? 'on' : 'off'), true).then(function (r) {
+      if (sw) delete sw.dataset.busy;
+      var out = (r.out || '').trim();
+      if (/^OK/.test(out)) {
+        toast(on ? '亮屏快充已开启（已解除温控降档）' : '亮屏快充已关闭（交回官方温控）');
+      } else if (out.indexOf('no-xm-node') >= 0) {
+        toast('本机没有厂商充电节点，无法使用该功能');
+        if (sw) sw.checked = !on;
+      } else {
+        toast(out.replace(/^ERR:/, '') || '操作失败');
+        if (sw) sw.checked = !on;
+      }
+      setTimeout(refreshPower, 700);
+    });
+  }
+
+  function stepGear(delta) {
+    var el = $('gear-value');
+    var cur = el && /^\d+$/.test(el.textContent) ? parseInt(el.textContent, 10) : null;
+    if (cur === null) { toast('未读取到厂商档位节点'); return; }
+    var next = cur + delta;
+    if (next < 0) next = 0;
+    if (next > 40) next = 40;
+    if (next === cur) return;
+    ctl('charge gear ' + next, true).then(function (r) {
+      var out = (r.out || '').trim();
+      if (/^OK/.test(out)) {
+        if (el) el.textContent = String(next);
+        toast('档位已设为 ' + next + (next > cur ? '（更保守）' : '（更放开）'));
+      } else {
+        toast(out.indexOf('node-reject') >= 0 ? '节点拒绝了该值' : '设置失败');
+      }
+    });
+  }
+
+  function probeCharge() {
+    var box = $('chg-probe-out');
+    if (box) { box.textContent = '读取中…'; box.classList.add('is-show'); }
+    return ctl('charge probe', true).then(function (r) {
+      var out = (r.out || '').trim();
+      if (box) {
+        box.textContent = out || '（未读取到任何充电节点）';
+        box.classList.add('is-show');
+      }
+      toast(out ? '节点已导出' : '未读取到节点');
     });
   }
 
@@ -474,6 +579,7 @@
   function kv(out) {
     var map = {};
     (out || '').split('\n').forEach(function (l) {
+      l = l.replace(/\r$/, '');
       var i = l.indexOf(':');
       if (i > 0 && map[l.slice(0, i)] === undefined) map[l.slice(0, i)] = l.slice(i + 1);
     });
@@ -725,19 +831,23 @@
     ctl('gamefps get').then(function (r) {
       var m = kv(r.out);
       var spoof = m.SPOOF_CFG === '1';
-      var html = heroHtml(meta.icon, '游戏帧率解锁', '当前机型：' + (m.MODEL || '未知')) +
+      var modelNow = m.MODEL || '未知';
+      var modelLabel = m.SPOOF_ON === '1' ? modelNow + ' · 伪装中' : modelNow;
+      var html = heroHtml(meta.icon, '游戏帧率解锁', '当前机型：' + modelLabel) +
         cardHtml('解锁方式',
           specRow('系统刷新率', (m.REFRESH || '120') + ' Hz', true) +
           specRow('游戏配置文件', (m.INI_COUNT || '0') + ' 个已改写') +
-          specRow('游戏进程', m.GAME_RUNNING === '1' ? '运行中' : '未运行'),
+          specRow('游戏进程', m.GAME_RUNNING === '1' ? '运行中' : '未运行') +
+          specRow('伪装状态', m.SPOOF_ON === '1' ? '已生效' : (spoof ? '待生效' : '未开启'), m.SPOOF_ON === '1'),
           '同时做两件事：锁定系统 120Hz；改写和平精英的帧率配置，把各画质档上限拉到 120。' +
           '游戏首次启动后配置文件才会生成，若显示 0 个请先开一局游戏再点「立即应用」。') +
         cardHtml('机型伪装（高级）',
           '<div class="opt2" id="spoof-opt">' +
             '<button data-spoof="0" class="' + (spoof ? '' : 'is-on') + '">关闭<small>默认，推荐</small></button>' +
-            '<button data-spoof="1" class="' + (spoof ? 'is-on' : '') + '">开启<small>仅游戏运行时伪装</small></button>' +
+            '<button data-spoof="1" class="' + (spoof ? 'is-on' : '') + '">开启<small>立即生效并常驻</small></button>' +
           '</div>',
-          '游戏按机型白名单决定帧率档位。开启后在游戏运行期间把机型临时伪装成已适配机型，退出游戏自动还原。' +
+          '帧率档位由机型白名单决定，而校验发生在游戏冷启动的瞬间。开启后立即把机型伪装为 ' +
+          (m.SPOOF_MODEL || '已适配机型') + ' 并常驻，退出游戏不还原，否则下次冷启动又会读回真实机型。' +
           '可能影响相机、银行类应用的机型判断，非必要不建议开启。') +
         cardHtml('操作',
           rowHtml('d-fps-apply', '立即应用', '改写游戏配置并锁定刷新率') +
@@ -746,12 +856,33 @@
       qsa('#spoof-opt button').forEach(function (b) {
         b.onclick = function () {
           var v = b.getAttribute('data-spoof');
+          if (b.disabled) return;
+          b.disabled = true;
           ctl('gamefps spoof ' + (v === '1' ? 'on' : 'off'), true).then(function (r) {
-            if (/^OK/.test((r.out || '').trim())) {
+            b.disabled = false;
+            var out = (r.out || '').trim();
+            if (!/^OK/.test(out)) {
+              var gext = (out.match(/EXT=(\d)\/(\d)/) || []);
+              var gtpl = (out.match(/TPL=(\d)\/(\d)/) || []);
+              var extW = gext[2], tplW = gtpl[2];
+              var hint = extW === '1' ? '外置可写但仍失败，请查看日志' :
+                         (tplW === '1' ? '外置不可写，已回退模板' : '外置与模板均不可写');
+              toast('写入失败：' + hint + ' EXT=' + (gext[1] || '?') + '/' + (extW || '?') +
+                    ' TPL=' + (gtpl[1] || '?') + '/' + (tplW || '?'));
+              return;
+            }
+            // 回读确认，避免"看似成功、重进又关"
+            ctl('gamefps get').then(function (r2) {
+              var real = kv(r2.out).SPOOF_CFG === '1';
               qsa('#spoof-opt button').forEach(function (x) { x.classList.remove('is-on'); });
-              b.classList.add('is-on');
-              toast(v === '1' ? '机型伪装已开启，重启模块后守护生效' : '机型伪装已关闭');
-            } else toast('操作失败');
+              var tgt = document.querySelector('#spoof-opt button[data-spoof="' + (real ? '1' : '0') + '"]');
+              if (tgt) tgt.classList.add('is-on');
+              if (real === (v === '1')) {
+                toast(v === '1' ? '机型伪装已生效并常驻' : '机型伪装已关闭，机型已还原');
+              } else {
+                toast('写入未生效：请检查 /data/adb/LuciferNexus/config 是否可写');
+              }
+            });
           });
         };
       });
@@ -902,7 +1033,7 @@
       .replace(/\u0001/g, 'nexus-core-ebpf.o');
   }
 
-  var LOG_LABEL = { service: '服务', core: '调度', 'nexus-cache': '缓存', scene: '场景', mvt_thermal: '温控', uiboost: '流畅', module: '模块' };
+  var LOG_LABEL = { service: '服务', core: '调度', 'nexus-cache': '缓存', scene: '场景', mvt_thermal: '温控', uiboost: '流畅', charge: '充电', module: '模块' };
 
   function logLabel(name) {
     var k = String(name).toLowerCase();
@@ -921,7 +1052,7 @@
         state.logCat = 'service';
         return;
       }
-      var prefer = ['service', 'core', 'scene', 'mvt_thermal', 'uiboost', 'module'];
+      var prefer = ['service', 'core', 'charge', 'scene', 'mvt_thermal', 'uiboost', 'module'];
       files.sort(function (a, b) {
         var ia = prefer.indexOf(a), ib = prefer.indexOf(b);
         return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
@@ -1131,6 +1262,17 @@
 
     var bp = $('bypass-switch');
     if (bp) bp.addEventListener('change', function () { toggleBypass(bp.checked); });
+
+    var fs = $('fast-switch');
+    if (fs) fs.addEventListener('change', function () { toggleFastCharge(fs.checked); });
+
+    var gm = $('gear-minus');
+    if (gm) gm.addEventListener('click', function () { stepGear(-1); });
+    var gp = $('gear-plus');
+    if (gp) gp.addEventListener('click', function () { stepGear(1); });
+
+    var pb = $('chg-probe-btn');
+    if (pb) pb.addEventListener('click', probeCharge);
 
     var logTabs = $('log-tabs');
     if (logTabs) logTabs.addEventListener('click', function (e) {
