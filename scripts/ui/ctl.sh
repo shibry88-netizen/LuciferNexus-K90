@@ -9,7 +9,7 @@
 #    charge status     充电协议 / 功率诊断（KEY:VALUE 行）
 #    charge fast on|off 亮屏快充（解除有线温控降档）
 #    charge gear <n>   厂商充电档位（越大越保守）
-#    charge probe      导出全部充电节点，用于协议排查
+#    charge probe      导出协议相关节点到 /data/adb/LuciferNexus/charge_probe.txt
 #    start | stop      启停线程调度引擎
 #    restart           重启引擎 + 温控守护
 #    feat-list         功能状态列表
@@ -232,6 +232,124 @@ do_bypass() {
 #   · wired_ctrl_limit 是厂商充电档位，数值越大越保守，范围因机型而异。
 # 本实现只做「解除降档 + 档位步进」，不硬写电流，避免过流风险；默认关闭。
 CHG_CONF="$CONF_DIR/charge.conf"
+SYSFS="${SYSFS:-/sys}"   # 可覆盖，便于离线回归测试
+
+# ── 充电节点探测 ─────────────────────────────────────────────
+# 各平台导出的节点名并不统一：qcom_smb5 / qcom_battmgr / 标准 typec class /
+# 小米 xm_power 各自不同，把单一路径写死就会在某些机型上读空（界面显示 "--"）。
+# 这里按「已知候选 → 目录扫描」两级回退，命中即回传节点路径，界面能看到数据来源。
+
+chg_short() {  # 全路径压成 "父目录/文件名"，便于界面展示（纯 shell，不依赖 sed）
+    local p="$1" b d
+    case "$p" in ""|-) printf '-'; return 0 ;; esac
+    p="${p%/}"
+    b="${p##*/}"
+    d="${p%/*}"
+    printf '%s/%s' "${d##*/}" "$b"
+}
+
+chg_scan() {  # $1=名称子串(空格分隔) 其余=目录；输出 "值|路径"
+    local pats="$1" d f n pat v
+    shift
+    for d in "$@"; do
+        [ -d "$d" ] || continue
+        for f in "$d"/*; do
+            [ -f "$f" ] || continue
+            n="${f##*/}"
+            for pat in $pats; do
+                case "$n" in
+                    *"$pat"*)
+                        v=$(cat "$f" 2>/dev/null)
+                        case "$v" in ""|unknown|UNKNOWN|Unknown) continue ;; esac
+                        printf '%s|%s' "$v" "$f"
+                        return 0
+                        ;;
+                esac
+            done
+        done
+    done
+    return 1
+}
+
+# CC 方向：优先字符串型节点（normal/reverse 无歧义），其次数字型（1=CC1,2=CC2）
+chg_cc() {  # 输出 "状态|原始值|来源"，状态 cc1/cc2/none/-
+    local p v st="" raw="" src="" d f
+    for p in \
+        "$SYSFS"/class/typec/port0/orientation \
+        "$SYSFS"/class/power_supply/usb/typec_cc_orientation \
+        "$SYSFS"/class/power_supply/usb/cc_orientation \
+        "$SYSFS"/class/typec/port0/cc_orientation \
+        "$SYSFS"/class/power_supply/port0/cc_orientation \
+        "$SYSFS"/class/power_supply/port/cc_orientation ; do
+        [ -f "$p" ] || continue
+        v=$(cat "$p" 2>/dev/null)
+        case "$v" in
+            normal|NORMAL|Normal)   st=cc1 ;;
+            reverse|REVERSE|Reverse) st=cc2 ;;
+            1) st=cc1 ;;
+            2) st=cc2 ;;
+            0) st=none ;;
+            *) st="" ;;
+        esac
+        [ -n "$st" ] && { raw="$v"; src="$p"; break; }
+    done
+    if [ -z "$src" ]; then
+        for d in "$SYSFS"/class/power_supply/*/ "$SYSFS"/class/typec/*/; do
+            [ -d "$d" ] || continue
+            for f in "$d"/*cc_orientation "$d"/orientation; do
+                [ -f "$f" ] || continue
+                v=$(cat "$f" 2>/dev/null)
+                case "$v" in ""|unknown|UNKNOWN|Unknown) continue ;; esac
+                case "$v" in
+                    normal|NORMAL)  st=cc1 ;;
+                    reverse|REVERSE) st=cc2 ;;
+                    1) st=cc1 ;;
+                    2) st=cc2 ;;
+                    0) st=none ;;
+                    *) continue ;;
+                esac
+                raw="$v"; src="$f"; break
+            done
+            [ -n "$src" ] && break
+        done
+    fi
+    printf '%s|%s|%s' "${st:--}" "${raw:--}" "$(chg_short "${src:--}")"
+}
+
+chg_pd() {  # PD 合同是否建立：pd_active → typec partner PD 版本 → 高压合同
+    local p v
+    v=$(cat "$SYSFS"/class/power_supply/usb/pd_active 2>/dev/null)
+    case "$v" in 0|1) printf '%s|usb/pd_active' "$v"; return 0 ;; esac
+    for p in "$SYSFS"/class/typec/*/usb_power_delivery_revision \
+             "$SYSFS"/class/typec/*-partner/usb_power_delivery_revision ; do
+        [ -f "$p" ] || continue
+        v=$(cat "$p" 2>/dev/null)
+        case "$v" in ""|0|0.0|unknown) continue ;; esac
+        printf '1|%s' "$(chg_short "$p")"
+        return 0
+    done
+    v=$(cat "$SYSFS"/class/power_supply/usb/voltage_max 2>/dev/null)
+    case "$v" in
+        ""|*[!0-9]*) ;;
+        *) [ "$v" -gt 5000000 ] 2>/dev/null && { printf '1|usb/voltage_max'; return 0; } ;;
+    esac
+    printf -- '-|-'
+}
+
+chg_proto() {  # 充电器类型：优先 real_type，其次 type；输出 "名称|性质|来源"
+    local p v
+    for p in "$SYSFS"/class/power_supply/usb/real_type "$SYSFS"/class/power_supply/usb/type ; do
+        [ -f "$p" ] || continue
+        v=$(cat "$p" 2>/dev/null)
+        case "$v" in ""|Unknown|unknown|None|none) continue ;; esac
+        case "$v" in \[*) v="${v#\[}" ;; esac      # 部分驱动用 [X] 标记当前项
+        case "$v" in *\]) v="${v%\]}" ;; esac
+        case "$v" in USB_*) v="${v#USB_}" ;; esac  # 统一成 DCP / PD / PD_PPS 等
+        printf '%s|direct|%s' "$v" "$(chg_short "$p")"
+        return 0
+    done
+    printf -- '-|none|-'
+}
 
 chg_get() {
     local k="$1" d="$2" ln v=""
@@ -263,12 +381,14 @@ chg_set() {
 
 do_charge() {
     local op="${2:-status}"
-    local b=/sys/class/power_supply/battery
-    local u=/sys/class/power_supply/usb
-    local xm=/sys/class/xm_power/charger/charger_thermal
+    local b="$SYSFS"/class/power_supply/battery
+    local u="$SYSFS"/class/power_supply/usb
+    local xm="$SYSFS"/class/xm_power/charger/charger_thermal
     case "$op" in
         status)
-            local s l c v t f ue ur pd cc rt tr gear fast xmp
+            local s l c v t f ue ur tr gear fast xmp bp bpo
+            local ccx cc ccraw ccsrc pdx pd pdsrc prx prx2 proto protosrc protonode
+            local vmax imax ver fchg pmax xg
             s=$(cat "$b/status" 2>/dev/null)
             l=$(cat "$b/capacity" 2>/dev/null)
             c=$(cat "$b/current_now" 2>/dev/null)
@@ -280,14 +400,36 @@ do_charge() {
             [ -z "$f" ] && f=$(cat "$b/charge_full_design" 2>/dev/null)
             ue=$(cat "$u/online" 2>/dev/null)
             ur=$(cat "$u/current_now" 2>/dev/null)
-            pd=$(cat "$u/pd_active" 2>/dev/null)
-            cc=$(cat "$u/typec_cc_orientation" 2>/dev/null)
-            rt=$(cat "$u/real_type" 2>/dev/null)
-            [ -z "$rt" ] && rt=$(cat "$u/type" 2>/dev/null)
             tr=$(cat "$xm/wired_thermal_remove" 2>/dev/null)
             gear=$(cat "$xm/wired_ctrl_limit" 2>/dev/null)
             fast=$(chg_get fast_charge 0)
             [ -d "$xm" ] && xmp=1 || xmp=0
+            # CC 方向：字符串型 typec 节点 → 数字型 power_supply 节点 → 目录扫描
+            ccx=$(chg_cc)
+            cc="${ccx%%|*}"; ccx="${ccx#*|}"
+            ccraw="${ccx%%|*}"; ccsrc="${ccx#*|}"
+            # PD 合同：pd_active → typec partner 的 PD 版本 → 高压合同
+            pdx=$(chg_pd)
+            pd="${pdx%%|*}"; pdsrc="${pdx#*|}"
+            # 充电器类型：real_type / type，直接读，不做功率推断
+            prx=$(chg_proto)
+            proto="${prx%%|*}"; prx2="${prx#*|}"
+            protosrc="${prx2%%|*}"; protonode="${prx2#*|}"
+            # 协商上限（µV / µA），用于解释"为什么只有 xx W"
+            vmax=$(cat "$u/voltage_max" 2>/dev/null)
+            imax=$(cat "$u/current_max" 2>/dev/null)
+            [ -z "$imax" ] && imax=$(cat "$u/input_current_limit" 2>/dev/null)
+            # 小米适配器认证位（拼写就是 pd_verifed，少一个 i）
+            ver=$(cat "$u/pd_verifed" 2>/dev/null)
+            [ -z "$ver" ] && ver=$(cat "$u/pd_verified" 2>/dev/null)
+            if [ -z "$ver" ]; then
+                ver=$(chg_scan "pd_verif" /sys/class/power_supply/*/ 2>/dev/null)
+                ver="${ver%%|*}"
+            fi
+            # pmic-glink 导出的厂商充电模式（部分内核有，读不到就空）
+            xg=/sys/devices/platform/pmic-glink/pmic_glink.power-supply.0/xiaomi
+            fchg=$(cat "$xg/fastchg_mode" 2>/dev/null)
+            pmax=$(cat "$xg/power_max" 2>/dev/null)
             local bp=0 bpo
             if [ -f "$MVT_SCRIPT" ]; then
                 bpo=$(sh "$MVT_SCRIPT" query-bypass 2>/dev/null)
@@ -301,9 +443,19 @@ do_charge() {
             echo "F:${f}"
             echo "USB_ON:${ue}"
             echo "USB_CUR:${ur}"
-            echo "USB_TYPE:${rt}"
+            echo "USB_TYPE:${proto}"
+            echo "USB_TYPE_SRC:${protosrc}"
+            echo "USB_TYPE_NODE:${protonode}"
             echo "PD:${pd}"
+            echo "PD_SRC:${pdsrc}"
             echo "CC:${cc}"
+            echo "CC_RAW:${ccraw}"
+            echo "CC_SRC:${ccsrc}"
+            echo "VMAX:${vmax}"
+            echo "IMAX:${imax}"
+            echo "VER:${ver}"
+            echo "FASTCHG:${fchg}"
+            echo "POWER_MAX:${pmax}"
             echo "XM:${xmp}"
             echo "TR:${tr}"
             echo "GEAR:${gear}"
@@ -350,18 +502,56 @@ do_charge() {
             fi
             ;;
         probe)
-            # 逐节点导出，用于「识别不到协议」时定位握手停在哪一层
-            local p n
-            for p in "$b"/* "$u"/*; do
-                [ -f "$p" ] || continue
-                n="${p%/*}"; n="$(printf '%s' "${n##*/}")"
-                echo "${n}.$(printf '%s' "${p##*/}")=$(cat "$p" 2>/dev/null)"
-            done
-            for p in "$xm"/*; do
-                [ -f "$p" ] || continue
-                echo "xm.$(printf '%s' "${p##*/}")=$(cat "$p" 2>/dev/null)"
-            done
-            [ -d "$xm" ] && echo "XM_PRESENT=1" || echo "XM_PRESENT=0"
+            # 只导出与协议判定相关的节点 + 厂商 / typec 全量，避免整树 dump 撑爆执行桥。
+            # 结果落盘，便于用户直接把文件发回来定位。
+            local p n d out
+            out="$DATA_DIR/charge_probe.txt"
+            {
+                echo "# LuciferNexus charge probe"
+                echo "[summary]"
+                echo "CC=$(chg_cc)"
+                echo "PD=$(chg_pd)"
+                echo "PROTO=$(chg_proto)"
+                echo "VER=$(cat "$u/pd_verifed" 2>/dev/null)"
+                echo "[battery]"
+                for n in status capacity current_now voltage_now temp charge_type health charge_full charge_full_design charge_counter cycle_count; do
+                    [ -f "$b/$n" ] && echo "battery.$n=$(cat "$b/$n" 2>/dev/null)"
+                done
+                echo "[usb]"
+                for n in online present type real_type voltage_now voltage_max current_max input_current_limit pd_active typec_cc_orientation typec_mode typec_power_role pd_verifed; do
+                    [ -f "$u/$n" ] && echo "usb.$n=$(cat "$u/$n" 2>/dev/null)"
+                done
+                echo "[usb-all]"
+                for p in "$u"/*; do
+                    [ -f "$p" ] || continue
+                    echo "usb.${p##*/}=$(cat "$p" 2>/dev/null)"
+                done
+                echo "[xm_power]"
+                for d in "$SYSFS"/class/xm_power/*/ "$SYSFS"/class/xm_power/*/*/; do
+                    [ -d "$d" ] || continue
+                    for p in "$d"*; do
+                        [ -f "$p" ] || continue
+                        echo "${d#"$SYSFS"/class/xm_power/}${p##*/}=$(cat "$p" 2>/dev/null)"
+                    done
+                done
+                echo "[typec]"
+                for d in "$SYSFS"/class/typec/*/; do
+                    [ -d "$d" ] || continue
+                    for p in "$d"*; do
+                        [ -f "$p" ] || continue
+                        echo "${d#"$SYSFS"/class/typec/}${p##*/}=$(cat "$p" 2>/dev/null)"
+                    done
+                done
+                echo "[power_supply]"
+                for d in "$SYSFS"/class/power_supply/*/; do
+                    [ -d "$d" ] || continue
+                    echo "node=${d#"$SYSFS"/class/power_supply/}"
+                done
+            } > "$out" 2>/dev/null
+            echo "CC=$(chg_cc)"
+            echo "PD=$(chg_pd)"
+            echo "PROTO=$(chg_proto)"
+            echo "FILE=$out"
             ;;
         *)
             echo "ERR:usage charge status|fast on|off|gear <n>|probe"

@@ -374,15 +374,22 @@
   /* ─────────── 充电页 ─────────── */
   // USB 充电协议枚举（高通 pmic 常见 real_type 取值）
   var PROTO_NAME = {
-    SDP: 'USB 标准', DCP: 'DCP', OCP: 'OCP', CDP: 'CDP',
-    PD: 'USB PD', PD_PPS: 'PD PPS', PPS: 'PD PPS',
+    SDP: 'USB 标准口', DCP: 'DCP 5V', OCP: 'OCP', CDP: 'CDP',
+    PD: 'USB PD', PD_DRP: 'USB PD', PD_PPS: 'PD PPS', PPS: 'PD PPS',
     HVDCP: 'QC 高压', HVDCP2: 'QC 2.0', HVDCP3: 'QC 3.0',
-    QC2: 'QC 2.0', QC3: 'QC 3.0', Unknown: '未知', None: '无'
+    HVDCP_3: 'QC 3.0', HVDCP_3P5: 'QC 3.0+', HVDCP_2: 'QC 2.0',
+    QC2: 'QC 2.0', QC3: 'QC 3.0', FLOAT: '非标充电器', USB_FLOAT: '非标充电器',
+    ACA: 'ACA 配件', APPLE_BRICK_ID: 'Apple 2.4A', WIRELESS: '无线充电',
+    USB: 'USB 已连接', Unknown: '未知', None: '无'
   };
 
   function protoLabel(t) {
     var k = String(t || '').trim();
-    return PROTO_NAME[k] || k || '未连接';
+    if (!k) return '未连接';
+    if (PROTO_NAME[k]) return PROTO_NAME[k];
+    var up = k.toUpperCase();
+    if (PROTO_NAME[up]) return PROTO_NAME[up];
+    return k;
   }
 
   function refreshPower() {
@@ -430,31 +437,53 @@
       setText($('m-voltage'), volV > 0 ? volV.toFixed(2) : '--');
       setText($('m-temp'), tempC > 0 ? tempC.toFixed(1) : '--');
 
-      /* —— 协议识别 —— */
+      /* —— 协议识别：优先直接读节点，读不到才退化为功率推断 —— */
       var rt = (m.USB_TYPE || '').trim();
+      if (rt === '-') rt = '';
+      var rtSrc = (m.USB_TYPE_SRC || '').trim();
+      var rtNode = (m.USB_TYPE_NODE || '').trim();
       var pd = (m.PD || '').trim();
+      var vmax = num(m.VMAX, 0);
+      var imax = num(m.IMAX, 0);
+      var limitW = (vmax > 0 && imax > 0) ? (vmax / 1e6) * (imax / 1e6) : 0;
+      var ver = (m.VER || '').trim();
       var badge = $('chg-proto');
       var detail = $('chg-proto-detail');
-      var name = protoLabel(rt);
+      var name = rt ? protoLabel(rt) : '未连接';
       var bstate = '0';
       var dtext = '插入充电器后读取握手结果';
 
       if (connected) {
-        var pps = /PPS/i.test(rt);
-        var highW = watt >= 20;
-        if (pps) { name = 'PD PPS'; bstate = '1'; dtext = '公版 PPS 已协商 · ' + volV.toFixed(1) + 'V / ' + curA.toFixed(1) + 'A'; }
-        else if (highW && (pd === '1' || /HVDCP|QC/i.test(rt))) {
+        if (rt && rtSrc === 'direct') {
           bstate = '1';
-          dtext = '快充已握手 · ' + volV.toFixed(1) + 'V / ' + curA.toFixed(1) + 'A';
-        } else if (highW) {
-          bstate = '1';
-          name = '私有快充';
-          dtext = '高功率输入 · 厂商协议工作正常';
+          dtext = '直读 ' + (rtNode || 'usb/real_type');
+          if (limitW > 0) {
+            dtext += ' · 合同 ' + (vmax / 1e6).toFixed(0) + 'V/' + (imax / 1e6).toFixed(1) + 'A，上限 ' + limitW.toFixed(0) + 'W';
+          }
+          if (/^(SDP|CDP)$/i.test(rt)) {
+            bstate = 'warn';
+            dtext = '标准 USB 数据口（' + rt.toUpperCase() + '）· 电流受 500mA～1.5A 限制';
+          } else if (/FLOAT/i.test(rt)) {
+            bstate = 'warn';
+            dtext = '非标充电器（FLOAT）· 未完成协议握手';
+          } else if (/^(DCP|OCP)$/i.test(rt)) {
+            bstate = 'warn';
+            dtext = 'BC1.2 普通充电器 · 无高压协商';
+          }
+        } else if (watt > 20) {
+          /* 没有协议节点时才允许推断，并且必须标明是推断 */
+          name = '快充 · 推断';
+          bstate = 'warn';
+          dtext = '无协议节点 · 仅按 ' + watt.toFixed(1) + 'W 推断';
         } else if (watt > 0.5) {
           bstate = 'warn';
           dtext = '仅 ' + watt.toFixed(1) + 'W · 未进入快充，检查线材、充电器与接口';
         } else {
           dtext = '已连接但未取电，可能处于旁路或限流状态';
+        }
+        /* 第三方适配器在小米机型上的典型特征：PD 已协商但私有认证未通过 */
+        if (pd === '1' && ver === '0' && /PD|PPS/i.test(rt)) {
+          dtext += ' · 私有认证未通过，功率被压在 27W 档';
         }
       }
       if (badge) {
@@ -464,8 +493,27 @@
       if (detail) detail.textContent = dtext;
 
       setText($('chg-usb'), m.USB_ON === '1' ? '已连接' : (connected ? '未知' : '未连接'));
-      setText($('chg-pd'), pd === '1' ? '已协商' : (connected ? '未协商' : '--'));
-      setText($('chg-cc'), m.CC === '1' ? '正插' : (m.CC === '0' ? '反插' : '--'));
+      setText($('chg-pd'), pd === '1' ? '已协商' : (pd === '0' ? '未协商' : '--'));
+
+      var ccv = (m.CC || '').trim();
+      var ccEl = $('chg-cc');
+      if (ccEl) {
+        ccEl.textContent = ccv === 'cc1' ? '正插 · CC1'
+          : ccv === 'cc2' ? '反插 · CC2'
+          : ccv === 'none' ? '未检测'
+          : (connected ? '未上报' : '--');
+        ccEl.title = (m.CC_RAW && m.CC_RAW !== '-')
+          ? ('原始值 ' + m.CC_RAW + ' @ ' + (m.CC_SRC || '-'))
+          : '内核未导出 CC 方向节点，可在下方“导出充电节点”查看完整清单';
+      }
+
+      var limEl = $('chg-limit');
+      if (limEl) {
+        limEl.textContent = limitW > 0
+          ? (vmax / 1e6).toFixed(0) + 'V·' + (imax / 1e6).toFixed(1) + 'A·' + limitW.toFixed(0) + 'W'
+          : '--';
+      }
+      setText($('chg-ver'), ver === '1' ? '已通过' : (ver === '0' ? '未通过' : '--'));
       setText($('chg-xm'), m.XM === '1' ? '可用' : '缺失');
 
       if (full > 0) {
@@ -533,7 +581,8 @@
         box.textContent = out || '（未读取到任何充电节点）';
         box.classList.add('is-show');
       }
-      toast(out ? '节点已导出' : '未读取到节点');
+      var mf = out.match(/FILE=(.+)/);
+      toast(out ? (mf ? '已导出：' + mf[1] : '节点已导出') : '未读取到节点');
     });
   }
 
