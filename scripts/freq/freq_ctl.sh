@@ -42,6 +42,8 @@ STATE_DIR="$DATA_DIR/state"
 CONF="$CONF_DIR/game_freq.conf"
 ORIG="$STATE_DIR/freq_orig.conf"
 CUR="$STATE_DIR/freq_cur.conf"
+CAP="$STATE_DIR/freq_cap.conf"
+OWNER="$STATE_DIR/freq_owner"
 LOG_FILE="$MODDIR/log/freq.log"
 SYSFS="${SYSFS:-/sys}"
 CPU_ROOT="$SYSFS/devices/system/cpu"
@@ -75,6 +77,28 @@ cfg_set() {
     fi
     printf '%s=%s\n' "$k" "$v" >> "$tmp"
     mv -f "$tmp" "$CONF" 2>/dev/null
+}
+
+# ── 温控上限（mvt_thermal 投递）────────────────────────────────
+# 语义：温控是安全天花板，用户档位是性能意图，实际生效取两者较小值。
+# 这样既不会让定频突破温度保护，也不会让温控把用户选的档位悄悄改掉。
+cap_get() {  # $1=键  $2=默认
+    [ -f "$CAP" ] || { printf '%s' "$2"; return 0; }
+    local ln v=""
+    while IFS= read -r ln || [ -n "$ln" ]; do
+        case "$ln" in "$1="*) v="${ln#*=}" ;; esac
+    done < "$CAP"
+    case "$v" in ''|*[!0-9]*) printf '%s' "$2" ;; *) printf '%s' "$v" ;; esac
+}
+
+cap_min() {  # $1=档位百分比  $2=cap 键
+    local want="$1" cap
+    cap=$(cap_get "$2" 100)
+    if [ "$cap" -ge 1 ] 2>/dev/null && [ "$cap" -lt "$want" ] 2>/dev/null; then
+        printf '%s' "$cap"
+    else
+        printf '%s' "$want"
+    fi
 }
 
 # ── 档位定义 ───────────────────────────────────────────────────
@@ -302,9 +326,10 @@ write_governor() {
 apply_profile() {
     local prof="$1" lock="$2"
     local p_prime p_perf g_pct prime_idx idx=0
-    p_prime=$(prof_prime_pct "$prof")
-    p_perf=$(prof_perf_pct "$prof")
-    g_pct=$(prof_gpu_pct "$prof")
+    # 叠加温控天花板：温控投递的 cap 更低时以 cap 为准
+    p_prime=$(cap_min "$(prof_prime_pct "$prof")" cpu_prime)
+    p_perf=$(cap_min "$(prof_perf_pct "$prof")" cpu_perf)
+    g_pct=$(cap_min "$(prof_gpu_pct "$prof")" gpu)
     prime_idx=$(cluster_roles)
 
     local pol mx avail cmin target fmax fmin pct
@@ -370,7 +395,11 @@ apply_profile() {
     fi
 
     printf 'prof=%s\nlock=%s\ngpu_lvl=%s\n' "$prof" "$lock" "${lvl:-}" > "$CUR" 2>/dev/null
-    log "应用档位 $(prof_name "$prof") 锁死=$lock prime=${p_prime}% perf=${p_perf}% gpu=${g_pct}%"
+    if [ -f "$CAP" ]; then
+        log "应用档位 $(prof_name "$prof") 锁死=$lock prime=${p_prime}% perf=${p_perf}% gpu=${g_pct}%（已叠加温控上限）"
+    else
+        log "应用档位 $(prof_name "$prof") 锁死=$lock prime=${p_prime}% perf=${p_perf}% gpu=${g_pct}%"
+    fi
 }
 
 # ── 恢复 ───────────────────────────────────────────────────────
@@ -406,7 +435,9 @@ restore_all() {
         fi
     fi
     rm -f "$CUR" 2>/dev/null
-    log "已恢复系统默认频率边界"
+    # 交还控制权：先撤 owner 再删 cap，温控引擎下一轮就会重新接管节点
+    rm -f "$OWNER" "$CAP" 2>/dev/null
+    log "已恢复系统默认频率边界，控制权交还温控"
 }
 
 # ── 状态 ───────────────────────────────────────────────────────
@@ -425,6 +456,18 @@ do_status() {
     echo "LOCK:${lock}"
     echo "MODE:${mode:-idle}"
     echo "LIMIT:$(cfg_get temp_limit 46)"
+    # 温控是否在限制定频：cap 存在且低于档位时，界面要显式说明「被温控压住」
+    local owner_pid=""
+    [ -f "$OWNER" ] && owner_pid=$(cat "$OWNER" 2>/dev/null)
+    case "$owner_pid" in ''|*[!0-9]*) owner_pid="" ;; esac
+    [ -n "$owner_pid" ] && [ -d "/proc/$owner_pid" ] || owner_pid=""
+    echo "OWNER:${owner_pid:+1}"
+    echo "CAP_PRIME:$(cap_get cpu_prime 0)"
+    echo "CAP_PERF:$(cap_get cpu_perf 0)"
+    echo "CAP_GPU:$(cap_get gpu 0)"
+    echo "EFF_PRIME:$(cap_min "$(prof_prime_pct "$prof")" cpu_prime)"
+    echo "EFF_PERF:$(cap_min "$(prof_perf_pct "$prof")" cpu_perf)"
+    echo "EFF_GPU:$(cap_min "$(prof_gpu_pct "$prof")" gpu)"
     echo "TEMP:${tmp}"
     local pol idx=0 mx mn cur
     for pol in "$CPU_ROOT"/cpufreq/policy*; do
@@ -437,9 +480,13 @@ do_status() {
     done
     gpu_probe
     if [ -n "$GP_CLASS" ]; then
-        echo "GPU_LVL:$(cat "$GP_CLASS/max_pwrlevel" 2>/dev/null):$(cat "$GP_CLASS/min_pwrlevel" 2>/dev/null)"
+        local _glv
+        _glv=$(cat "$GP_CLASS/max_pwrlevel" 2>/dev/null)
+        echo "GPU_LVL:${_glv}:$(cat "$GP_CLASS/min_pwrlevel" 2>/dev/null)"
         echo "GPU_NUM:${GP_NUM}"
         echo "GPU_TOP:$(gpu_level_hz 0)"
+        # 当前 max_pwrlevel 对应的频率：界面要能看出「档位 4 到底是 1.00 还是 0.8 GHz」
+        echo "GPU_HZ:$(gpu_level_hz "$_glv")"
     fi
 }
 
@@ -448,9 +495,10 @@ do_guard() {
     local prof lock p_prime p_perf g_pct prime_idx
     prof=$(cfg_get profile perf)
     lock=$(cfg_get lock 0)
-    p_prime=$(prof_prime_pct "$prof")
-    p_perf=$(prof_perf_pct "$prof")
-    g_pct=$(prof_gpu_pct "$prof")
+    # 叠加温控天花板：温控投递的 cap 更低时以 cap 为准
+    p_prime=$(cap_min "$(prof_prime_pct "$prof")" cpu_prime)
+    p_perf=$(cap_min "$(prof_perf_pct "$prof")" cpu_perf)
+    g_pct=$(cap_min "$(prof_gpu_pct "$prof")" gpu)
     prime_idx=$(cluster_roles)
 
     local pol mx avail cmin target want idx=0 cur

@@ -96,6 +96,12 @@ rm -f "$MODDIR/scripts/dex2oat/last_compile.conf" 2>/dev/null || true
 rm -f "$MODDIR/scripts/feature_state.conf" 2>/dev/null || true
 rm -rf "$MODDIR/scripts/.deploy_backup" 2>/dev/null || true
 
+# ===================== 还原云控设置 =====================
+if [ -f "$MODDIR/scripts/cloud/cloud_ctl.sh" ]; then
+    sh "$MODDIR/scripts/cloud/cloud_ctl.sh" freeze off >/dev/null 2>&1 || true
+    echo "  已恢复云控拉取"
+fi
+
 # ===================== 还原游戏帧率解锁 =====================
 if [ -f "$MODDIR/scripts/game/fps_unlock.sh" ]; then
     sh "$MODDIR/scripts/game/fps_unlock.sh" restore >/dev/null 2>&1 || true

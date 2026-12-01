@@ -285,6 +285,24 @@ watchdog_uiboost() {
 # ── 游戏自动定频（CPU/GPU）──────────────────────────────────────
 # 与 mvt_thermal 的分工：mvt 管温控档位与上限，这里管"按用户档位锁死"。
 # 两者都写 scaling_max_freq，因此定频只在游戏/手动期间接管，退出即归还。
+# ── 云控治理 ───────────────────────────────────────────────────
+# 只还原属性状态，不主动拉黑组件：开关由用户在 WebUI 决定，这里保证重启后仍然一致。
+start_cloud() {
+    local ctl="$MODDIR/scripts/cloud/cloud_ctl.sh"
+    local conf="$CONF_DIR/cloud.conf"
+    [ -f "$ctl" ] || return 0
+    local want=0
+    [ -f "$conf" ] && want=$(grep '^freeze=' "$conf" 2>/dev/null | cut -d'=' -f2)
+    case "$want" in 1) ;; *) return 0 ;; esac
+    # persist 属性重启本就保留，这里兜底一次，防止被系统或其它模块改回
+    local cur
+    cur=$(getprop persist.sys.sc_allow_conn 2>/dev/null)
+    if [ "$cur" != "0" ]; then
+        setprop persist.sys.sc_allow_conn 0 2>/dev/null
+        nexus_log "service" "OK" "云控拉取已按配置冻结"
+    fi
+}
+
 start_gamefreq() {
     local ctl="$MODDIR/scripts/freq/freq_ctl.sh"
     local watch="$MODDIR/scripts/freq/freq_watch.sh"
@@ -1209,6 +1227,7 @@ main() {
     start_gamefps
     start_charge
     start_gamefreq
+    start_cloud
 
     # 11. UI 流畅度优化 (UIboots)
     start_uiboost

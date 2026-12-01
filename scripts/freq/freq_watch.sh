@@ -33,6 +33,9 @@ STATE_DIR="$DATA_DIR/state"
 CONF="$DATA_DIR/config/game_freq.conf"
 SYSFS="${SYSFS:-/sys}"
 MODE_F="$STATE_DIR/freq_mode"
+# 控制权声明：本文件存在且 PID 存活时，温控引擎不再直接写频率节点，
+# 改为投递 freq_cap.conf 由定频引擎取 min 后生效。
+OWNER_F="$STATE_DIR/freq_owner"
 PIDF="$STATE_DIR/freq_watch.pid"
 LOG_FILE="$MODDIR/log/freq.log"
 
@@ -70,6 +73,7 @@ fi
 
 # 退出必须还原，否则卸载/停用后一直锁在最高频
 cleanup() {
+    rm -f "$OWNER_F" 2>/dev/null
     sh "$CTL" restore >/dev/null 2>&1
     echo idle > "$MODE_F" 2>/dev/null
     rm -rf "$LOCKDIR" 2>/dev/null
@@ -113,7 +117,7 @@ restore_now() { sh "$CTL" restore >/dev/null 2>&1; }
 run_loop() {
     local mode=idle want src prof lock auto manual enabled
     local temp limit off_ticks=0 hot=0 base_prof base_lock eff_prof eff_lock
-    local tick=0 last_sig=""
+    local tick=0 last_sig="" settle=0
 
     # 上次异常残留：先还原一次，避免带着旧锁跑
     restore_now
@@ -132,7 +136,12 @@ run_loop() {
         case "$limit" in ''|*[!0-9]*) limit=46 ;; esac
 
         if [ "$enabled" != "1" ]; then
-            if [ "$mode" = "locked" ]; then restore_now; mode=idle; echo idle > "$MODE_F"; fi
+            if [ "$mode" = "locked" ]; then
+                rm -f "$OWNER_F" 2>/dev/null
+                restore_now
+                mode=idle
+                echo idle > "$MODE_F"
+            fi
             sleep 4
             continue
         fi
@@ -166,25 +175,34 @@ run_loop() {
         if [ "$want" = "1" ]; then
             off_ticks=0
             if [ "$mode" != "locked" ] || [ "$last_sig" != "${eff_prof}:${eff_lock}" ]; then
+                # 先声明控制权，再写节点：温控看到 owner 就会改用 cap 投递
+                echo $$ > "$OWNER_F" 2>/dev/null
                 apply_now "$eff_prof" "$eff_lock"
                 mode=locked
+                settle=0
                 last_sig="${eff_prof}:${eff_lock}"
                 echo "${src}" > "$MODE_F" 2>/dev/null
                 log "进入${src}态，档位 ${eff_prof}，锁死=${eff_lock}"
             elif [ "$hot" != "1" ]; then
-                # 每 3 轮（约 6s）守护一次，偏离才重写；过热降档期间不抢回高频
-                [ $((tick % 3)) -eq 0 ] && sh "$CTL" guard >/dev/null 2>&1
+                # 前 6 轮（约 12s）每轮收敛，让温控刚投递的 cap 立刻生效；
+                # 之后每 3 轮（约 6s）守护一次，偏离才重写。过热降档期间不抢回高频。
+                if [ "$settle" -lt 6 ] || [ $((tick % 3)) -eq 0 ]; then
+                    sh "$CTL" guard >/dev/null 2>&1
+                fi
+                settle=$((settle + 1))
             fi
         else
             if [ "$mode" = "locked" ]; then
                 off_ticks=$((off_ticks + 1))
                 # 2s × 4 = 8s 迟滞
                 if [ "$off_ticks" -ge 4 ]; then
+                    rm -f "$OWNER_F" 2>/dev/null
                     restore_now
                     mode=idle
                     last_sig=""
+                    settle=0
                     echo idle > "$MODE_F" 2>/dev/null
-                    log "目标进程已退出，恢复默认频率"
+                    log "目标进程已退出，恢复默认频率，控制权交还温控"
                     off_ticks=0
                 fi
             fi

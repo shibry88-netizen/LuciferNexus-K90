@@ -617,7 +617,12 @@
                icon: '<path d="m12 3 8 4.6v9.8L12 21l-8-4.6V7.6L12 3Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="m12 9.4 3.4 2v4L12 17.4l-3.4-2v-4L12 9.4Z" stroke="currentColor" stroke-width="1.3" opacity=".65"/>' }
   };
 
-  var FEATURE_ORDER = ['nexus-core', 'scene', 'mvt', 'nexus-cache', 'dex2oat', 'vulkan', 'gamefreq', 'gamefps'];
+  var FEATURE_ORDER = ['nexus-core', 'scene', 'mvt', 'nexus-cache', 'dex2oat', 'vulkan', 'gamefreq', 'gamefps', 'cloudcontrol'];
+
+  FEATURE_META['cloudcontrol'] = {
+    name: '云控治理', desc: '冻结小米云端下发的性能策略，避免锁帧与限频', tag: '系统',
+    icon: '<path d="M7.4 18.2a4.2 4.2 0 0 1-.6-8.4 5.6 5.6 0 0 1 10.8-1.2 4.8 4.8 0 0 1-.4 9.6H7.4Z" stroke="currentColor" stroke-width="1.55" stroke-linejoin="round"/><path d="M9.2 14.4h5.6" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><path d="M12 11.6v5.6" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>'
+  };
 
   FEATURE_META['gamefreq'] = {
     name: '游戏定频', desc: '进入游戏后把 CPU / GPU 锁在用户选定档位', tag: '频率',
@@ -879,6 +884,106 @@
         specRow('图层缓存', '64 MB')));
   }
 
+  /* —— 云控治理 —— */
+  function renderCloudDetail() {
+    var meta = FEATURE_META['cloudcontrol'];
+    ctl('cloud status').then(function (r) {
+      var m = kv(r.out);
+      var frozen = (m.FROZEN || '0').trim() === '1';
+      var prop = (m.PROP || '').trim();
+      var dbOk = (m.DB_OK || '0').trim() === '1';
+      var dbKb = parseInt(m.DB_KB || '0', 10) || 0;
+      var dbMt = (m.DB_MTIME || '-').trim();
+      var jp = (m.JOYOSE_PID || '0').trim();
+      var dev = (m.DEVICE || '').trim();
+      var known = (m.DEVICE_KNOWN || '0').trim() === '1';
+
+      var devText = dev && dev !== '未知'
+        ? dev + (known ? '（K90 系列，云端有下发）' : '')
+        : '未识别';
+
+      var dbText = dbOk
+        ? (dbKb >= 1024 ? (dbKb / 1024).toFixed(1) + ' MB' : dbKb + ' KB') + ' · ' + dbMt
+        : '未生成';
+
+      var html = heroHtml(meta.icon, '云控治理',
+          frozen ? '已冻结 · 云端策略不再覆盖本地设置'
+                 : '正常拉取 · 可能被下发限频策略') +
+        cardHtml('云端状态',
+          specRow('冻结属性', prop === '（未设置）' ? '未设置（等同允许拉取）' : prop,
+                  frozen) +
+          specRow('Joyose', jp !== '0' ? '运行中 · PID ' + jp : '未运行') +
+          specRow('云控数据库', dbText) +
+          specRow('设备代号', devText, known && !frozen),
+          '云控配置缓存在 /data/data/com.xiaomi.joyose/databases/teg_config.db，' +
+          'Joyose 每次拉取前会读 persist.sys.sc_allow_conn，为 0 时跳过云端连接。') +
+        cardHtml('治理',
+          rowSwitch('d-cc-freeze', '冻结云控拉取',
+            '阻止 Joyose 从云端覆盖策略（保留计步、伪基站防护等本地功能）', frozen) +
+          '<div class="freq-empty" style="margin-top:10px">' +
+          (frozen
+            ? '已冻结。重启 Joyose 后生效；本地已有的策略仍会执行，只是不会再被云端更新。'
+            : '未冻结。云控可能按机型下发温度降帧表、屏幕驱动层帧率锁与大核基线，' +
+              '表现为「温度不高却掉帧」「游戏内设 120 帧仍锁 90」。') + '</div>') +
+        cardHtml('云控通常限制什么',
+          '<div class="cc-list">' +
+          '<div class="cc-item"><b>屏幕驱动层帧率锁</b><span>novatek_gex_fps_limit，' +
+          '按包名锁帧，游戏内怎么调都无效</span></div>' +
+          '<div class="cc-item"><b>温度降帧表</b><span>dynamic_fps_global，' +
+          '43℃ 锁 90 帧、45℃ 锁 60 帧这类温度-帧率对照</span></div>' +
+          '<div class="cc-item"><b>大核基线</b><span>migt，游戏场景下大核只跑约 1.0GHz</span></div>' +
+          '<div class="cc-item"><b>PID 温控</b><span>PID_M / PID_T，超阈值逐级降帧</span></div>' +
+          '</div>',
+          '这些是策略性限频，与电池温度无关——30℃ 也可能被锁在最低档。') +
+        cardHtml('操作',
+          rowHtml('d-cc-probe', '导出诊断', '属性、组件、数据库、进程一次看全') +
+          rowHtml('d-cc-refresh', '刷新状态', '重新读取属性与数据库'));
+
+      detailShell(meta, html);
+      bindCloudActions();
+    });
+  }
+
+  function bindCloudActions() {
+    var sw = $('d-cc-freeze');
+    if (sw) sw.querySelector('input').onchange = function (e) {
+      var on = e.target.checked;
+      e.target.disabled = true;
+      ctl('cloud set enabled ' + (on ? '1' : '0'), true).then(function (r) {
+        e.target.disabled = false;
+        var out = (r.out || '').trim();
+        var ok = /^OK/.test(out);
+        toast(ok ? (on ? '已冻结云控拉取' : '已恢复云控拉取') : (out.replace(/^ERR:/, '') || '操作失败'));
+        if (!ok) { e.target.checked = !on; return; }
+        if (state.features) state.features['cloudcontrol'] = on ? 'enabled' : 'disabled';
+        loadFeatures();
+        setTimeout(function () { if (state.detailId === 'cloudcontrol') renderCloudDetail(); }, 700);
+      });
+    };
+
+    var pb = $('d-cc-probe');
+    if (pb) pb.onclick = function () {
+      ctl('cloud probe').then(function (r) {
+        var box = $('cc-probe-out');
+        if (!box) {
+          box = document.createElement('pre');
+          box.id = 'cc-probe-out';
+          box.className = 'probe-out is-show';
+          $('detail-body').appendChild(box);
+        }
+        box.textContent = (r.out || '（空）').trim();
+        box.classList.add('is-show');
+        toast('诊断已导出');
+      });
+    };
+
+    var rf = $('d-cc-refresh');
+    if (rf) rf.onclick = function () {
+      renderCloudDetail();
+      toast('已刷新');
+    };
+  }
+
   /* —— 游戏定频 —— */
   // CPU 的 cpufreq 节点单位是 kHz，GPU 的 devfreq 节点单位是 Hz，不能共用除数
   function cpuLabel(v) {
@@ -921,12 +1026,25 @@
 
       var gpuTop = gpuLabel(m.GPU_TOP);
       var glv = (m.GPU_LVL || '').split(':');
+      var gpuCurHz = gpuLabel(m.GPU_HZ);
       var gpuLvlText = glv.length === 2
-        ? '上限 ' + glv[0] + ' / 下限 ' + glv[1] + '（0 = 最高，共 ' + (m.GPU_NUM || '?') + ' 档）'
+        ? glv[0] + ' / ' + glv[1] + ' · ' + (m.GPU_NUM || '?') + ' 档' +
+          (gpuCurHz !== '--' ? ' · ' + gpuCurHz : '')
         : '--';
       var modeText = mode === 'game' ? '游戏中 · 已锁定'
         : mode === 'manual' ? '手动常驻'
         : '待机';
+
+      // 温控天花板：mvt_thermal 会把档位上限投递过来，定频取两者较小值。
+      // 这里把「被温控压住」显式说出来，否则用户会以为档位按钮失灵。
+      var PROF_PCT = { eco: [55, 50, 40], balance: [75, 70, 65], perf: [90, 88, 85], max: [100, 100, 100] };
+      var base = PROF_PCT[prof] || PROF_PCT.perf;
+      var capP = parseInt(m.CAP_PRIME || '0', 10) || 0;
+      var capG = parseInt(m.CAP_GPU || '0', 10) || 0;
+      var capped = capP > 0 && capP < base[0];
+      var capText = capped
+        ? capP + '% / GPU ' + (capG || '--') + '%'
+        : '未介入';
 
       var profBtns = [
         ['eco', '省电', '50~55%'],
@@ -945,17 +1063,21 @@
       }).join('') : '<div class="freq-empty">还没有白名单。进入游戏后点「添加当前应用」，下次启动该游戏会自动按选定档位锁定。</div>';
 
       var html = heroHtml(meta.icon, '游戏定频',
-          enabled ? (modeText + ' · ' + (m.PROF_NAME || '性能') + (lock ? ' · 锁死' : ''))
+          enabled ? (modeText + ' · ' + (m.PROF_NAME || '性能') + (lock ? ' · 锁死' : '') +
+                    (capped ? ' · 温控限 ' + capP + '%' : ''))
                   : '未启用') +
         cardHtml('档位',
           '<div class="opt4" id="fq-prof">' + profBtns + '</div>' +
           '<div style="height:10px"></div>' +
           specRow('CPU 上限', cpuText, true) +
-          specRow('GPU 最高', gpuTop) +
+          specRow('GPU 硬件上限', gpuTop) +
           specRow('GPU 档位', gpuLvlText) +
+          specRow('温控上限', capText, capped) +
           specRow('电池温度', temp > 0 ? temp.toFixed(1) + ' ℃' : '--'),
           '「CPU 上限」按簇显示，8 Elite 是 2×4.32G + 6×3.53G，没有小核；' +
-          '档位百分比作用在每簇各自的最高频上，不会把超大核当小核砍。') +
+          '档位百分比作用在每簇各自的最高频上，不会把超大核当小核砍。' +
+          'GPU 档位 0 为满频、数字越大越低。动态温控开启时会投递一个更低的百分比作为天花板，' +
+          '两者取小执行，不会互相抢写节点。') +
         cardHtml('锁定方式',
           rowSwitch('d-fq-lock', '锁死频率', '下限=上限，频率不再随负载浮动（发热明显上升）', lock) +
           rowSwitch('d-fq-auto', '进入游戏自动锁定', '检测到白名单应用运行时按当前档位接管', auto) +
@@ -967,7 +1089,9 @@
         cardHtml('温度保护',
           '<button class="drow" id="d-fq-temp"><div class="drow-t">温度阈值' +
           '<div class="drow-s">超过即自动降到省电档并解除锁死，回落 4℃ 后恢复</div></div>' +
-          '<div class="drow-a">' + limit + ' ℃</div></button>') +
+          '<div class="drow-a">' + limit + ' ℃</div></button>' +
+          '<div class="freq-empty">动态温控同时开着的话，它按自己的档位算出的上限会作为天花板，' +
+          '两者取较低值执行——不存在「谁最后写谁赢」的来回覆盖。</div>') +
         cardHtml('操作',
           rowHtml('d-fq-apply', '立即应用', '按当前档位写入 CPU / GPU 节点') +
           rowHtml('d-fq-restore', '恢复默认频率', '归还系统原始上下限') +
@@ -1168,7 +1292,8 @@
     dex2oat: renderDexDetail,
     vulkan: renderVulkanDetail,
     gamefps: renderGameFpsDetail,
-    gamefreq: renderGameFreqDetail
+    gamefreq: renderGameFreqDetail,
+    cloudcontrol: renderCloudDetail
   };
 
   function openDetail(id) {
@@ -1251,6 +1376,18 @@
   function onFeatureToggle(id, enable, inp) {
     var item = inp.closest('.feature-item');
     var meta = FEATURE_META[id] || { name: id };
+    if (id === 'cloudcontrol') {
+      inp.disabled = true;
+      ctl('cloud set enabled ' + (enable ? '1' : '0'), true).then(function (r) {
+        inp.disabled = false;
+        var ok = /^OK/.test((r.out || '').trim());
+        if (item) item.classList.toggle('is-off', !enable);
+        toast(ok ? (meta.name + (enable ? ' 已启用' : ' 已停用')) : '操作失败');
+        if (ok && state.features) state.features[id] = enable ? 'enabled' : 'disabled';
+        if (!ok) inp.checked = !enable;
+      });
+      return;
+    }
     if (id === 'gamefreq') {
       inp.disabled = true;
       ctl('freq set enabled ' + (enable ? '1' : '0'), true).then(function (r) {
@@ -1501,6 +1638,17 @@
       var id = state.detailId;
       if (!id) return;
       var meta = FEATURE_META[id] || { name: id };
+      if (id === 'cloudcontrol') {
+        ctl('cloud set enabled ' + (dsw.checked ? '1' : '0'), true).then(function (r) {
+          if (/^OK/.test((r.out || '').trim())) {
+            state.features[id] = dsw.checked ? 'enabled' : 'disabled';
+            toast(meta.name + (dsw.checked ? ' 已启用' : ' 已停用'));
+            loadFeatures();
+            setTimeout(function () { if (state.detailId === 'cloudcontrol') renderCloudDetail(); }, 700);
+          } else { toast('操作失败'); dsw.checked = !dsw.checked; }
+        });
+        return;
+      }
       if (id === 'gamefreq') {
         ctl('freq set enabled ' + (dsw.checked ? '1' : '0'), true).then(function (r) {
           if (/^OK/.test((r.out || '').trim())) {

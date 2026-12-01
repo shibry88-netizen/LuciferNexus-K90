@@ -562,6 +562,7 @@ do_charge() {
 # ── 频率定频（CPU / GPU）───────────────────────────────────────
 # 引擎在 scripts/freq/，这里只做命令代理与状态合并，避免 UI 直接拼路径。
 FREQ_CTL="$MODDIR/scripts/freq/freq_ctl.sh"
+CLOUD_CTL="$MODDIR/scripts/cloud/cloud_ctl.sh"
 FREQ_WATCH="$MODDIR/scripts/freq/freq_watch.sh"
 FREQ_CONF="$CONF_DIR/game_freq.conf"
 
@@ -576,6 +577,26 @@ freq_watch_alive() {
     pid=$(cat "$p" 2>/dev/null)
     case "$pid" in ''|*[!0-9]*) return 1 ;; esac
     [ -d "/proc/$pid" ]
+}
+
+do_cloud() {
+    local op="${2:-status}"
+    [ -f "$CLOUD_CTL" ] || { echo "ERR:引擎缺失"; return 1; }
+    case "$op" in
+        status) sh "$CLOUD_CTL" status ;;
+        probe)  sh "$CLOUD_CTL" probe ;;
+        freeze) sh "$CLOUD_CTL" freeze "${3:-}" ;;
+        set)
+            # WebUI 的开关走这里：set enabled 1/0 → freeze on/off
+            case "$3" in
+                enabled)
+                    if [ "$4" = "1" ]; then sh "$CLOUD_CTL" freeze on; else sh "$CLOUD_CTL" freeze off; fi
+                    ;;
+                *) echo "ERR:arg" ;;
+            esac
+            ;;
+        *) echo "ERR:op" ;;
+    esac
 }
 
 do_freq() {
@@ -763,6 +784,12 @@ do_feat_list() {
     [ -f "$fc" ] && gv=$(grep '^enabled=' "$fc" 2>/dev/null | cut -d'=' -f2)
     [ -z "$gv" ] && gv=0
     [ "$gv" = "1" ] && echo "gamefreq=enabled" || echo "gamefreq=disabled"
+    # 云控治理：独立配置，默认关闭
+    local cc="$CONF_DIR/cloud.conf"
+    local cv=0
+    [ -f "$cc" ] && cv=$(grep '^freeze=' "$cc" 2>/dev/null | cut -d'=' -f2)
+    [ -z "$cv" ] && cv=0
+    [ "$cv" = "1" ] && echo "cloudcontrol=enabled" || echo "cloudcontrol=disabled"
 }
 
 do_feat() {
@@ -780,6 +807,7 @@ do_feat() {
             nexus-cache) [ -f "$MODDIR/nexus-cache/nexus-cache" ] && { ( cd "$MODDIR/nexus-cache" && nohup ./nexus-cache >/dev/null 2>&1 & ); echo "OK:缓存感知已启用"; } || echo "OK:缓存感知已启用(待重启生效)" ;;
             scene)   echo "OK:Scene 已启用，需重启模块生效" ;;
             gamefreq) do_freq freq set enabled 1 >/dev/null 2>&1; echo "OK:游戏定频已启用" ;;
+            cloudcontrol) do_cloud cloud freeze on >/dev/null 2>&1; echo "OK:云控已冻结（需重启 Joyose 生效）" ;;
             *)       echo "OK:已启用" ;;
         esac
     else
@@ -790,6 +818,7 @@ do_feat() {
             nexus-cache) pkill -f "[n]exus-cache" 2>/dev/null; echo "OK:缓存感知已停用" ;;
             scene)   echo "OK:Scene 已停用，需重启模块生效" ;;
             gamefreq) do_freq freq set enabled 0 >/dev/null 2>&1; echo "OK:游戏定频已停用" ;;
+            cloudcontrol) do_cloud cloud freeze off >/dev/null 2>&1; echo "OK:云控已恢复" ;;
             *)       echo "OK:已停用" ;;
         esac
     fi
@@ -1321,6 +1350,7 @@ case "$1" in
     mvt-restart) pkill -f "[m]vt_thermal" 2>/dev/null; sleep 0.3; nohup sh "$MVT_SCRIPT" >/dev/null 2>&1 & echo "OK:restarted" ;;
     gamefps)     do_gamefps "$@" ;;
     freq)        do_freq "$@" ;;
+    cloud)       do_cloud "$@" ;;
     reboot)      do_reboot ;;
     bugreport)   do_bugreport ;;
     paths)       do_paths ;;

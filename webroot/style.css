@@ -1302,3 +1302,28 @@ h1, h2, p { margin: 0; }
   margin-top: 9px;
   line-height: 1.6;
 }
+
+/* ── 云控治理 ─────────────────────────────────────────────── */
+.cc-list {
+  display: grid;
+  gap: 9px;
+}
+.cc-item {
+  padding: 10px 12px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--line);
+  background: var(--bg-elev);
+}
+.cc-item b {
+  display: block;
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--text-1);
+  margin-bottom: 3px;
+}
+.cc-item span {
+  display: block;
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--text-3);
+}

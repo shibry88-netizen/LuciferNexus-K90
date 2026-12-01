@@ -5,6 +5,7 @@ case "$0" in
     *)   SCRIPT_DIR=$(pwd) ;;
 esac
 MODDIR=${SCRIPT_DIR%/*/*}
+SYSFS="${SYSFS:-/sys}"
 CONFIG_FILE="$MODDIR/scripts/thermal/thermal_config_mvt.conf"
 LOG_FILE="$MODDIR/log/mvt.log"
 THERMAL_DIR="/data/vendor/thermal/config"
@@ -13,6 +14,35 @@ PID_FILE="$MODDIR/mvt_thermal.pid"
 WALL_HIT_FILE="$MODDIR/mvt_wall_hit"
 # 标记当前旁路由「温度墙触发」联动开启（区别于手动/旁路温度阈值触发），用于温度回落后自动回收
 WALL_BYPASS_FILE="$MODDIR/mvt_wall_bypass"
+# 与「游戏定频」的仲裁：
+#   freq_owner 记录定频守护的 PID（存活则视为它独占频率节点）
+#   freq_cap.conf 是温控投递过去的频率上限，由定频引擎取 min 后生效
+DATA_DIR="/data/adb/LuciferNexus"
+FREQ_OWNER_FILE="$DATA_DIR/state/freq_owner"
+FREQ_CAP_FILE="$DATA_DIR/state/freq_cap.conf"
+
+# 返回定频守护 PID；没有或不存活返回空
+freq_owner_pid() {
+    [ -f "$FREQ_OWNER_FILE" ] || return 0
+    _fo_p=$(cat "$FREQ_OWNER_FILE" 2>/dev/null)
+    case "$_fo_p" in ''|*[!0-9]*) return 0 ;; esac
+    [ -d "/proc/$_fo_p" ] || return 0
+    printf '%s' "$_fo_p"
+}
+
+# 把本档位的上限投递给定频引擎（内容不变则不写，避免每 3 秒刷盘）
+# 用法: write_freq_cap <prime%> <perf%> <gpu%>
+write_freq_cap() {
+    [ -n "$(freq_owner_pid)" ] || return 0
+    _fc_cur=$(cat "$FREQ_CAP_FILE" 2>/dev/null)
+    _fc_new="cpu_prime=$1
+cpu_perf=$2
+gpu=$3"
+    [ "$_fc_cur" = "$_fc_new" ] && return 0
+    mkdir -p "${FREQ_CAP_FILE%/*}" 2>/dev/null
+    printf '%s\n' "$_fc_new" > "$FREQ_CAP_FILE" 2>/dev/null
+    mvt_log "INFO 频率由游戏定频接管，投递温控上限 prime=$1% perf=$2% gpu=$3%"
+}
 
 mvt_log() {
     local level="${1:-INFO}"
@@ -52,10 +82,10 @@ read_config() {
 }
 
 get_battery_info() {
-    battery_level=$(cat /sys/class/power_supply/battery/capacity 2>/dev/null || echo "50")
-    battery_temp=$(cat /sys/class/power_supply/battery/temp 2>/dev/null || echo "250")
+    battery_level=$(cat ${SYSFS}/class/power_supply/battery/capacity 2>/dev/null || echo "50")
+    battery_temp=$(cat ${SYSFS}/class/power_supply/battery/temp 2>/dev/null || echo "250")
     battery_temp=$((battery_temp / 10))
-    is_charging=$(cat /sys/class/power_supply/battery/status 2>/dev/null || echo "Discharging")
+    is_charging=$(cat ${SYSFS}/class/power_supply/battery/status 2>/dev/null || echo "Discharging")
 }
 
 get_foreground_app() {
@@ -93,11 +123,11 @@ profile_dir_of() {
 # CPU 频率上限百分比（相对 cpuinfo_max_freq）
 profile_cpu_pct_of() {
     case "$1" in
-        eco)     echo "55 60" ;;   # 小核簇 大核簇
-        balance) echo "75 80" ;;
+        eco)     echo "50 55" ;;   # Prime 簇 / 其余簇（8 Elite 无小核）
+        balance) echo "70 75" ;;
         perf)    echo "100 100" ;;
         max)     echo "100 100" ;;
-        *)       echo "75 80" ;;
+        *)       echo "70 75" ;;
     esac
 }
 
@@ -145,18 +175,39 @@ nearest_freq() {
     echo "$_nf_best"
 }
 
-# 写 CPU 各簇上限：policy 按编号排序，第一簇用小核百分比，其余用大核百分比
+# 写 CPU 各簇上限。
+# 簇角色按 cpuinfo_max_freq 判定，不按 policy 编号：8 Elite 是 2×4.32G + 6×3.53G，
+# 没有小核，把第一簇当小核砍会把两个超大核压到一半以下。
+# 定频引擎接管期间不写节点，只投递上限给 freq_cap.conf，由它取 min 后生效。
 apply_cpu_limits() {
     _ap="$1"
     _pcts=$(profile_cpu_pct_of "$_ap")
-    _pct_small=$(echo "$_pcts" | awk '{print $1}')
-    _pct_big=$(echo "$_pcts" | awk '{print $2}')
-    _pol_idx=0
-    for _pol in /sys/devices/system/cpu/cpufreq/policy*; do
+    _pct_prime=$(echo "$_pcts" | awk '{print $1}')
+    _pct_perf=$(echo "$_pcts" | awk '{print $2}')
+
+    # 先找 prime 簇（cpuinfo_max_freq 最大者），决定每簇用哪个百分比
+    _prime_pol=""
+    _prime_max=0
+    for _pol in ${SYSFS}/devices/system/cpu/cpufreq/policy*; do
+        [ -d "$_pol" ] || continue
+        _mx=$(cat "$_pol/cpuinfo_max_freq" 2>/dev/null)
+        case "$_mx" in ''|*[!0-9]*) continue ;; esac
+        if [ "$_mx" -gt "$_prime_max" ] 2>/dev/null; then
+            _prime_max=$_mx
+            _prime_pol=$_pol
+        fi
+    done
+
+    if [ -n "$(freq_owner_pid)" ]; then
+        write_freq_cap "$_pct_prime" "$_pct_perf" "$(profile_gpu_pct_of "$_ap")"
+        return 0
+    fi
+
+    for _pol in ${SYSFS}/devices/system/cpu/cpufreq/policy*; do
         [ -d "$_pol" ] || continue
         _max=$(cat "$_pol/cpuinfo_max_freq" 2>/dev/null)
         case "$_max" in ''|*[!0-9]*) continue ;; esac
-        if [ "$_pol_idx" -eq 0 ]; then _pct=$_pct_small; else _pct=$_pct_big; fi
+        if [ "$_pol" = "$_prime_pol" ]; then _pct=$_pct_prime; else _pct=$_pct_perf; fi
         _target=$(( _max * _pct / 100 ))
         _avail=$(cat "$_pol/scaling_available_frequencies" 2>/dev/null)
         if [ -n "$_avail" ]; then
@@ -166,7 +217,6 @@ apply_cpu_limits() {
         fi
         [ -z "$_f" ] || [ "$_f" = "0" ] && _f=$_target
         echo "$_f" > "$_pol/scaling_max_freq" 2>/dev/null || true
-        _pol_idx=$((_pol_idx + 1))
     done
 }
 
@@ -174,7 +224,9 @@ apply_cpu_limits() {
 apply_gpu_limits() {
     _gp="$1"
     _pct=$(profile_gpu_pct_of "$_gp")
-    for _dev in /sys/class/kgsl/kgsl-3d0/devfreq /sys/class/devfreq/*gpu*; do
+    # 定频接管期间同样不碰节点，上限已由 apply_cpu_limits 连同 GPU 一起投递
+    [ -n "$(freq_owner_pid)" ] && return 0
+    for _dev in ${SYSFS}/class/kgsl/kgsl-3d0/devfreq ${SYSFS}/class/devfreq/*gpu*; do
         [ -d "$_dev" ] || continue
         _avail=$(cat "$_dev/available_frequencies" 2>/dev/null)
         _cur_max=$(cat "$_dev/max_freq" 2>/dev/null)
@@ -200,20 +252,33 @@ apply_gpu_limits() {
             echo simple_ondemand > "$_dev/governor" 2>/dev/null || true
         fi
     done
+    # 同步写 pwrlevel 档位号：部分内核只认档位不认 devfreq 频率，
+    # 且 WebUI 统一按 pwrlevel 读数，不写会出现「界面显示满频、实际被限」的错觉。
+    _kgsl="${SYSFS}/class/kgsl/kgsl-3d0"
+    if [ -f "$_kgsl/num_pwrlevels" ] && [ -f "$_kgsl/max_pwrlevel" ]; then
+        _n=$(cat "$_kgsl/num_pwrlevels" 2>/dev/null)
+        case "$_n" in ''|*[!0-9]*) _n=0 ;; esac
+        if [ "$_n" -gt 1 ] 2>/dev/null; then
+            _lvl=$(( (100 - _pct) * (_n - 1) / 100 ))
+            [ "$_lvl" -lt 0 ] && _lvl=0
+            [ "$_lvl" -ge "$_n" ] && _lvl=$((_n - 1))
+            echo "$_lvl" > "$_kgsl/max_pwrlevel" 2>/dev/null || true
+        fi
+    fi
     # Adreno 传统节点兜底
-    if [ -f /sys/class/kgsl/kgsl-3d0/max_gpu_freq ]; then
-        _hw_max=$(cat /sys/class/kgsl/kgsl-3d0/max_pwrlevel 2>/dev/null)
-        _maxf=$(cat /sys/class/kgsl/kgsl-3d0/devfreq/max_freq 2>/dev/null)
+    if [ -f ${SYSFS}/class/kgsl/kgsl-3d0/max_gpu_freq ]; then
+        _hw_max=$(cat ${SYSFS}/class/kgsl/kgsl-3d0/max_pwrlevel 2>/dev/null)
+        _maxf=$(cat ${SYSFS}/class/kgsl/kgsl-3d0/devfreq/max_freq 2>/dev/null)
         if [ -n "$_maxf" ] && [ "$_pct" != "100" ]; then
-            echo $(( _maxf * _pct / 100 )) > /sys/class/kgsl/kgsl-3d0/max_gpu_freq 2>/dev/null || true
+            echo $(( _maxf * _pct / 100 )) > ${SYSFS}/class/kgsl/kgsl-3d0/max_gpu_freq 2>/dev/null || true
         fi
     fi
     # 极致档解除 GPU 空闲降频限制，其余档还原
-    if [ -f /sys/class/kgsl/kgsl-3d0/force_clk_on ]; then
+    if [ -f ${SYSFS}/class/kgsl/kgsl-3d0/force_clk_on ]; then
         if [ "$_gp" = "max" ]; then
-            echo 1 > /sys/class/kgsl/kgsl-3d0/force_clk_on 2>/dev/null || true
+            echo 1 > ${SYSFS}/class/kgsl/kgsl-3d0/force_clk_on 2>/dev/null || true
         else
-            echo 0 > /sys/class/kgsl/kgsl-3d0/force_clk_on 2>/dev/null || true
+            echo 0 > ${SYSFS}/class/kgsl/kgsl-3d0/force_clk_on 2>/dev/null || true
         fi
     fi
     return 0
@@ -270,8 +335,8 @@ apply_thermal() {
     local thermal_level=$(read_config "thermal_scene" "1 1")
     local screen_state="0"
     
-    if [ -f /sys/class/backlight/panel0-backlight/brightness ]; then
-        local brightness=$(cat /sys/class/backlight/panel0-backlight/brightness 2>/dev/null || echo "0")
+    if [ -f ${SYSFS}/class/backlight/panel0-backlight/brightness ]; then
+        local brightness=$(cat ${SYSFS}/class/backlight/panel0-backlight/brightness 2>/dev/null || echo "0")
         [ "$brightness" -gt 0 ] 2>/dev/null && screen_state="1"
     fi
     
@@ -345,7 +410,7 @@ apply_thermal() {
 apply_temp_wall_state() {
     local wall_c="$1"
     case "$wall_c" in ''|*[!0-9]*) wall_c=0 ;; esac
-    local t_message=/sys/class/thermal/thermal_message
+    local t_message=${SYSFS}/class/thermal/thermal_message
     [ "$wall_c" -gt 110 ] 2>/dev/null && wall_c=110
     if [ -f "$t_message/temp_state" ]; then
         if [ "$wall_c" -gt 0 ] 2>/dev/null; then
@@ -364,8 +429,8 @@ current_temp_wall() {
     local thermal_level=$(read_config "thermal_scene" "1 1")
     local screen_state="0"
 
-    if [ -f /sys/class/backlight/panel0-backlight/brightness ]; then
-        local brightness=$(cat /sys/class/backlight/panel0-backlight/brightness 2>/dev/null || echo "0")
+    if [ -f ${SYSFS}/class/backlight/panel0-backlight/brightness ]; then
+        local brightness=$(cat ${SYSFS}/class/backlight/panel0-backlight/brightness 2>/dev/null || echo "0")
         [ "$brightness" -gt 0 ] 2>/dev/null && screen_state="1"
     fi
 
@@ -578,7 +643,7 @@ main() {
         fi
 
         if [ "$current_log" = "1" ]; then
-            local now_current=$(cat /sys/class/power_supply/battery/current_now 2>/dev/null || echo "0")
+            local now_current=$(cat ${SYSFS}/class/power_supply/battery/current_now 2>/dev/null || echo "0")
             local current_n=$(wc -l < "$MODDIR/log/current.log" 2>/dev/null || echo "0")
             if [ "$current_n" -gt 500 ] 2>/dev/null; then
                 tail -400 "$MODDIR/log/current.log" > "$MODDIR/log/current.tmp" 2>/dev/null
@@ -707,6 +772,26 @@ query_status() {
 }
 
 case "${1:-}" in
+    applycpu)
+        # 调试/排障：按档位写一次 CPU 上限（受定频仲裁保护）
+        apply_cpu_limits "${2:-balance}"
+        echo "OK:cpu:${2:-balance}"
+        exit 0
+        ;;
+    applygpu)
+        apply_gpu_limits "${2:-balance}"
+        echo "OK:gpu:${2:-balance}"
+        exit 0
+        ;;
+    freq-owner)
+        if _p=$(freq_owner_pid) && [ -n "$_p" ]; then
+            echo "OWNER:$_p"
+            [ -f "$FREQ_CAP_FILE" ] && sed 's/^/CAP:/' "$FREQ_CAP_FILE" 2>/dev/null
+        else
+            echo "OWNER:"
+        fi
+        exit 0
+        ;;
     profile)
         # 用法: mvt_thermal.sh profile            → 输出当前档位
         #       mvt_thermal.sh profile perf       → 立即切换并应用
