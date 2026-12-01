@@ -282,6 +282,49 @@ watchdog_uiboost() {
 # 移植自「青山护眼−小米14移植包1.5−303」：将护眼特性/资源文件 bind mount 到
 # /product 使系统加载节律护眼2.0 + 蓝光波形。开关默认关闭。
 # 开关: scripts/qingshan/qingshan.conf 的 qingshan_switch (1=开启 / 0=关闭，缺省关闭)
+# ── 游戏自动定频（CPU/GPU）──────────────────────────────────────
+# 与 mvt_thermal 的分工：mvt 管温控档位与上限，这里管"按用户档位锁死"。
+# 两者都写 scaling_max_freq，因此定频只在游戏/手动期间接管，退出即归还。
+start_gamefreq() {
+    local ctl="$MODDIR/scripts/freq/freq_ctl.sh"
+    local watch="$MODDIR/scripts/freq/freq_watch.sh"
+    [ -f "$ctl" ] && [ -f "$watch" ] || return 0
+    local conf="$CONF_DIR/game_freq.conf"
+    [ -f "$conf" ] || return 0
+    local en=$(read_switch "$conf" "0" "enabled")
+    if [ "$en" != "1" ]; then
+        nexus_log "service" "INFO" "游戏定频未启用"
+        return 0
+    fi
+    # 上次异常退出可能残留锁频，先还原再拉起守护
+    sh "$ctl" restore >/dev/null 2>&1
+    if ! pgrep -f "[f]req_watch.sh start" >/dev/null 2>&1; then
+        sh "$watch" start >/dev/null 2>&1 &
+    fi
+    nexus_log "service" "OK" "游戏定频已启动 (档位=$(sh "$ctl" status 2>/dev/null | grep -m1 '^PROF:' | cut -d: -f2))"
+}
+
+watchdog_gamefreq() {
+    local ctl="$MODDIR/scripts/freq/freq_ctl.sh"
+    local watch="$MODDIR/scripts/freq/freq_watch.sh"
+    [ -f "$ctl" ] && [ -f "$watch" ] || return 0
+    local conf="$CONF_DIR/game_freq.conf"
+    [ -f "$conf" ] || return 0
+    local en=$(read_switch "$conf" "0" "enabled")
+    if [ "$en" = "1" ]; then
+        if ! pgrep -f "[f]req_watch.sh start" >/dev/null 2>&1; then
+            sh "$watch" start >/dev/null 2>&1 &
+            nexus_log "service" "INFO" "游戏定频守护已重新拉起"
+        fi
+    else
+        # 关闭开关后必须归还频率，否则会一直锁在游戏档位
+        if [ -f "$DATA_DIR/state/freq_mode" ]; then
+            sh "$ctl" restore >/dev/null 2>&1
+        fi
+        pgrep -f "[f]req_watch.sh start" >/dev/null 2>&1 && pkill -f "[f]req_watch.sh start" 2>/dev/null
+    fi
+}
+
 start_gamefps() {
     local script="$MODDIR/scripts/game/fps_unlock.sh"
     [ -f "$script" ] || return 0
@@ -1165,6 +1208,7 @@ main() {
     # 10. 游戏帧率解锁（和平精英等）
     start_gamefps
     start_charge
+    start_gamefreq
 
     # 11. UI 流畅度优化 (UIboots)
     start_uiboost
@@ -1201,6 +1245,7 @@ main() {
             is_feature_active nexus-cache && watchdog_nexus-cache
             watchdog_uiboost
             watchdog_gamefps
+            watchdog_gamefreq
             watchdog_qingshan
             is_feature_active nexus-core && watchdog_core
             nexus_log "service" "DEBUG" "看门狗轮询结束"

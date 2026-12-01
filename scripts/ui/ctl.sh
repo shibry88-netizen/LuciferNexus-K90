@@ -559,6 +559,118 @@ do_charge() {
     esac
 }
 
+# ── 频率定频（CPU / GPU）───────────────────────────────────────
+# 引擎在 scripts/freq/，这里只做命令代理与状态合并，避免 UI 直接拼路径。
+FREQ_CTL="$MODDIR/scripts/freq/freq_ctl.sh"
+FREQ_WATCH="$MODDIR/scripts/freq/freq_watch.sh"
+FREQ_CONF="$CONF_DIR/game_freq.conf"
+
+freq_ensure_watch() {
+    freq_watch_alive && return 0
+    sh "$FREQ_WATCH" start >/dev/null 2>&1 &
+}
+
+freq_watch_alive() {
+    local p="$DATA_DIR/state/freq_watch.pid" pid
+    [ -f "$p" ] || return 1
+    pid=$(cat "$p" 2>/dev/null)
+    case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+    [ -d "/proc/$pid" ]
+}
+
+do_freq() {
+    local op="${2:-status}"
+    [ -f "$FREQ_CTL" ] || { echo "ERR:引擎缺失"; return 1; }
+    case "$op" in
+        status)
+            sh "$FREQ_CTL" status 2>/dev/null | while IFS= read -r _l; do echo "$_l"; done
+            if freq_watch_alive; then echo "WATCH:1"; else echo "WATCH:0"; fi
+            ;;
+        probe)    sh "$FREQ_CTL" probe ;;
+        apply)    sh "$FREQ_CTL" apply "${3:-}" "${4:-}" ;;
+        restore)  sh "$FREQ_CTL" restore ;;
+        set)
+            [ -n "$3" ] || { echo "ERR:arg"; return 1; }
+            case "$3" in
+                enabled)
+                    sh "$FREQ_CTL" set enabled "$4" || { echo "ERR:write"; return 1; }
+                    if [ "$4" = "1" ]; then
+                        freq_ensure_watch
+                        echo "OK:enabled"
+                    else
+                        sh "$FREQ_WATCH" stop >/dev/null 2>&1
+                        echo "OK:disabled"
+                    fi
+                    ;;
+                *)
+                    sh "$FREQ_CTL" set "$3" "$4"
+                    # 手动开关即时生效，不必等下一轮
+                    case "$3" in manual|profile|lock)
+                        freq_ensure_watch
+                        # 改档位/锁死后立即按新配置写一次，不用等守护下一轮
+                        freq_watch_alive && sleep 0.2 && sh "$FREQ_CTL" apply >/dev/null 2>&1
+                        ;;
+                    esac
+                    ;;
+            esac
+            ;;
+        start)
+            sh "$FREQ_CTL" set enabled 1 >/dev/null 2>&1
+            freq_watch_alive && { echo "OK:already"; return 0; }
+            freq_ensure_watch
+            echo "OK:started"
+            ;;
+        stop)
+            sh "$FREQ_WATCH" stop >/dev/null 2>&1
+            sh "$FREQ_CTL" set enabled 0 >/dev/null 2>&1
+            echo "OK:stopped"
+            ;;
+        once)     sh "$FREQ_WATCH" once ;;
+        front)
+            # 取当前前台包名，供"添加当前应用"用：点击触发，低频，允许 pipe
+            local line tok
+            line=$(dumpsys activity activities 2>/dev/null | grep -m1 -E 'topResumedActivity=|mResumedActivity:')
+            [ -n "$line" ] || { echo "ERR:no-foreground"; return 1; }
+            for tok in $line; do
+                case "$tok" in
+                    */*.*) echo "PKG:${tok%%/*}"; return 0 ;;
+                esac
+            done
+            echo "ERR:parse"
+            ;;
+        app-add)
+            local pkg="$3" cur
+            case "$pkg" in ''|*[!A-Za-z0-9._]*) echo "ERR:bad-pkg"; return 1 ;; esac
+            cur=$(sh "$FREQ_CTL" status 2>/dev/null | while IFS= read -r _l; do
+                case "$_l" in APPS:*) echo "${_l#APPS:}" ;; esac
+            done)
+            case ",$cur," in
+                *",$pkg,"*) echo "OK:exists"; return 0 ;;
+            esac
+            if [ -z "$cur" ]; then cur="$pkg"; else cur="$cur,$pkg"; fi
+            sh "$FREQ_CTL" set apps "$cur" >/dev/null 2>&1
+            echo "OK:added:$pkg"
+            ;;
+        app-del)
+            local pkg="$3" cur out="" one
+            [ -n "$pkg" ] || { echo "ERR:arg"; return 1; }
+            cur=$(sh "$FREQ_CTL" status 2>/dev/null | while IFS= read -r _l; do
+                case "$_l" in APPS:*) echo "${_l#APPS:}" ;; esac
+            done)
+            for one in $(printf '%s' "$cur" | tr ',' ' '); do
+                [ -n "$one" ] || continue
+                [ "$one" = "$pkg" ] && continue
+                if [ -z "$out" ]; then out="$one"; else out="$out,$one"; fi
+            done
+            sh "$FREQ_CTL" set apps "$out" >/dev/null 2>&1
+            echo "OK:removed:$pkg"
+            ;;
+        *)
+            echo "ERR:usage freq status|probe|apply|restore|set|start|stop|once|front|app-add|app-del"
+            ;;
+    esac
+}
+
 # ── 引擎启停 ──
 do_start() {
     feature_enabled nexus-core || { echo "ERR:线程调度已被停用"; return 1; }
@@ -645,6 +757,12 @@ do_feat_list() {
     [ -f "$fps" ] && fv=$(grep '^fps_unlock=' "$fps" 2>/dev/null | cut -d'=' -f2)
     [ -z "$fv" ] && fv=1
     [ "$fv" = "1" ] && echo "gamefps=enabled" || echo "gamefps=disabled"
+    # 游戏定频同样独立配置
+    local fc="$CONF_DIR/game_freq.conf"
+    local gv=0
+    [ -f "$fc" ] && gv=$(grep '^enabled=' "$fc" 2>/dev/null | cut -d'=' -f2)
+    [ -z "$gv" ] && gv=0
+    [ "$gv" = "1" ] && echo "gamefreq=enabled" || echo "gamefreq=disabled"
 }
 
 do_feat() {
@@ -661,6 +779,7 @@ do_feat() {
             mvt)     [ -f "$MVT_SCRIPT" ] && { pkill -f "[m]vt_thermal" 2>/dev/null; sleep 0.3; nohup sh "$MVT_SCRIPT" >/dev/null 2>&1 & }; echo "OK:动态温控已启用" ;;
             nexus-cache) [ -f "$MODDIR/nexus-cache/nexus-cache" ] && { ( cd "$MODDIR/nexus-cache" && nohup ./nexus-cache >/dev/null 2>&1 & ); echo "OK:缓存感知已启用"; } || echo "OK:缓存感知已启用(待重启生效)" ;;
             scene)   echo "OK:Scene 已启用，需重启模块生效" ;;
+            gamefreq) do_freq freq set enabled 1 >/dev/null 2>&1; echo "OK:游戏定频已启用" ;;
             *)       echo "OK:已启用" ;;
         esac
     else
@@ -670,6 +789,7 @@ do_feat() {
             mvt)     pkill -f "[m]vt_thermal" 2>/dev/null; echo "OK:动态温控已停用" ;;
             nexus-cache) pkill -f "[n]exus-cache" 2>/dev/null; echo "OK:缓存感知已停用" ;;
             scene)   echo "OK:Scene 已停用，需重启模块生效" ;;
+            gamefreq) do_freq freq set enabled 0 >/dev/null 2>&1; echo "OK:游戏定频已停用" ;;
             *)       echo "OK:已停用" ;;
         esac
     fi
@@ -1200,6 +1320,7 @@ case "$1" in
     conf-info)   do_conf_info ;;
     mvt-restart) pkill -f "[m]vt_thermal" 2>/dev/null; sleep 0.3; nohup sh "$MVT_SCRIPT" >/dev/null 2>&1 & echo "OK:restarted" ;;
     gamefps)     do_gamefps "$@" ;;
+    freq)        do_freq "$@" ;;
     reboot)      do_reboot ;;
     bugreport)   do_bugreport ;;
     paths)       do_paths ;;

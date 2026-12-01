@@ -617,7 +617,12 @@
                icon: '<path d="m12 3 8 4.6v9.8L12 21l-8-4.6V7.6L12 3Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="m12 9.4 3.4 2v4L12 17.4l-3.4-2v-4L12 9.4Z" stroke="currentColor" stroke-width="1.3" opacity=".65"/>' }
   };
 
-  var FEATURE_ORDER = ['nexus-core', 'scene', 'mvt', 'nexus-cache', 'dex2oat', 'vulkan', 'gamefps'];
+  var FEATURE_ORDER = ['nexus-core', 'scene', 'mvt', 'nexus-cache', 'dex2oat', 'vulkan', 'gamefreq', 'gamefps'];
+
+  FEATURE_META['gamefreq'] = {
+    name: '游戏定频', desc: '进入游戏后把 CPU / GPU 锁在用户选定档位', tag: '频率',
+    icon: '<path d="M12 20.5a8.5 8.5 0 1 1 8.5-8.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><path d="M12 12l4.2-4.2" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><circle cx="12" cy="12" r="1.9" fill="currentColor"/><path d="M18.5 6.5 21 4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>'
+  };
 
   FEATURE_META['gamefps'] = {
     name: '游戏帧率', desc: '解除和平精英等游戏的帧率白名单限制', tag: '游戏',
@@ -874,6 +879,196 @@
         specRow('图层缓存', '64 MB')));
   }
 
+  /* —— 游戏定频 —— */
+  // CPU 的 cpufreq 节点单位是 kHz，GPU 的 devfreq 节点单位是 Hz，不能共用除数
+  function cpuLabel(v) {
+    var n = parseFloat(v);
+    if (!isFinite(n) || n <= 0) return '--';
+    return (n / 1e6).toFixed(2) + ' GHz';
+  }
+  function gpuLabel(v) {
+    var n = parseFloat(v);
+    if (!isFinite(n) || n <= 0) return '--';
+    return (n / 1e9).toFixed(2) + ' GHz';
+  }
+
+  function renderGameFreqDetail() {
+    var meta = FEATURE_META['gamefreq'];
+    ctl('freq status').then(function (r) {
+      var m = kv(r.out);
+      var prof = (m.PROF || 'perf').trim();
+      var lock = (m.LOCK || '0').trim() === '1';
+      var enabled = (m.ENABLED || '0').trim() === '1';
+      var auto = (m.AUTO || '1').trim() === '1';
+      var manual = (m.MANUAL || '0').trim() === '1';
+      var mode = (m.MODE || 'idle').trim();
+      var temp = parseFloat(m.TEMP || '0');
+      if (temp > 200) temp = temp / 10;
+      var limit = (m.LIMIT || '46').trim();
+
+      // CPU 各簇上限
+      var caps = [];
+      var cpus = [];
+      (r.out || '').split('\n').forEach(function (l) {
+        l = l.replace(/\r$/, '');
+        if (l.indexOf('CPU:') === 0) {
+          var a = l.split(':');
+          cpus.push({ max: a[3], min: a[2], cur: a[4] || '' });
+        }
+      });
+      cpus.forEach(function (c) { caps.push(cpuLabel(c.max)); });
+      var cpuText = caps.length ? caps.join(' / ') : '--';
+
+      var gpuTop = gpuLabel(m.GPU_TOP);
+      var glv = (m.GPU_LVL || '').split(':');
+      var gpuLvlText = glv.length === 2
+        ? '上限 ' + glv[0] + ' / 下限 ' + glv[1] + '（0 = 最高，共 ' + (m.GPU_NUM || '?') + ' 档）'
+        : '--';
+      var modeText = mode === 'game' ? '游戏中 · 已锁定'
+        : mode === 'manual' ? '手动常驻'
+        : '待机';
+
+      var profBtns = [
+        ['eco', '省电', '50~55%'],
+        ['balance', '平衡', '70~75%'],
+        ['perf', '性能', '88~90%'],
+        ['max', '极致', '100%']
+      ].map(function (p) {
+        return '<button data-prof="' + p[0] + '" class="' + (prof === p[0] ? 'is-on' : '') + '">' +
+          p[1] + '<small>' + p[2] + '</small></button>';
+      }).join('');
+
+      var apps = (m.APPS || '').split(',').filter(function (x) { return x.trim(); });
+      var chips = apps.length ? apps.map(function (a) {
+        return '<span class="freq-chip"><span>' + a.trim() + '</span>' +
+          '<button data-del="' + a.trim() + '" aria-label="移除">×</button></span>';
+      }).join('') : '<div class="freq-empty">还没有白名单。进入游戏后点「添加当前应用」，下次启动该游戏会自动按选定档位锁定。</div>';
+
+      var html = heroHtml(meta.icon, '游戏定频',
+          enabled ? (modeText + ' · ' + (m.PROF_NAME || '性能') + (lock ? ' · 锁死' : ''))
+                  : '未启用') +
+        cardHtml('档位',
+          '<div class="opt4" id="fq-prof">' + profBtns + '</div>' +
+          '<div style="height:10px"></div>' +
+          specRow('CPU 上限', cpuText, true) +
+          specRow('GPU 最高', gpuTop) +
+          specRow('GPU 档位', gpuLvlText) +
+          specRow('电池温度', temp > 0 ? temp.toFixed(1) + ' ℃' : '--'),
+          '「CPU 上限」按簇显示，8 Elite 是 2×4.32G + 6×3.53G，没有小核；' +
+          '档位百分比作用在每簇各自的最高频上，不会把超大核当小核砍。') +
+        cardHtml('锁定方式',
+          rowSwitch('d-fq-lock', '锁死频率', '下限=上限，频率不再随负载浮动（发热明显上升）', lock) +
+          rowSwitch('d-fq-auto', '进入游戏自动锁定', '检测到白名单应用运行时按当前档位接管', auto) +
+          rowSwitch('d-fq-manual', '手动常驻锁定', '不看游戏，开机即锁定直到手动关闭', manual)) +
+        cardHtml('游戏白名单',
+          '<button class="drow" id="d-fq-add"><div class="drow-t">添加当前前台应用' +
+          '<div class="drow-s">先进游戏，再回来点这里</div></div><div class="drow-a">›</div></button>' +
+          '<div class="freq-apps" id="fq-apps">' + chips + '</div>') +
+        cardHtml('温度保护',
+          '<button class="drow" id="d-fq-temp"><div class="drow-t">温度阈值' +
+          '<div class="drow-s">超过即自动降到省电档并解除锁死，回落 4℃ 后恢复</div></div>' +
+          '<div class="drow-a">' + limit + ' ℃</div></button>') +
+        cardHtml('操作',
+          rowHtml('d-fq-apply', '立即应用', '按当前档位写入 CPU / GPU 节点') +
+          rowHtml('d-fq-restore', '恢复默认频率', '归还系统原始上下限') +
+          rowHtml('d-fq-probe', '导出节点能力', '查看各簇频表与 GPU 档位表'));
+
+      detailShell(meta, html);
+      bindFreqActions();
+    });
+  }
+
+  function rowSwitch(id, title, sub, on) {
+    return '<div class="row-item" id="' + id + '"><div class="row-main">' +
+      '<div class="row-title">' + title + '</div><div class="row-sub">' + sub + '</div></div>' +
+      '<label class="switch"><input type="checkbox" ' + (on ? 'checked' : '') + '>' +
+      '<span class="switch-track"><span class="switch-knob"></span></span></label></div>';
+  }
+
+  function bindFreqActions() {
+    function refresh() { setTimeout(function () { if (state.detailId === 'gamefreq') renderGameFreqDetail(); }, 600); }
+    function set(k, v, msg) {
+      return ctl('freq set ' + k + ' ' + v, true).then(function (r) {
+        var out = (r.out || '').trim();
+        toast(/^OK/.test(out) ? (msg || '已保存') : (out.replace(/^ERR:/, '') || '写入失败'));
+        refresh();
+      });
+    }
+
+    qsa('#fq-prof button').forEach(function (b) {
+      b.onclick = function () { set('profile', b.getAttribute('data-prof'), '档位已切换'); };
+    });
+
+    var lockRow = $('d-fq-lock'), autoRow = $('d-fq-auto'), manRow = $('d-fq-manual');
+    if (lockRow) lockRow.querySelector('input').onchange = function (e) {
+      set('lock', e.target.checked ? '1' : '0', e.target.checked ? '已锁死频率' : '已解除锁死');
+    };
+    if (autoRow) autoRow.querySelector('input').onchange = function (e) {
+      set('auto_game', e.target.checked ? '1' : '0');
+    };
+    if (manRow) manRow.querySelector('input').onchange = function (e) {
+      set('manual', e.target.checked ? '1' : '0', e.target.checked ? '已常驻锁定' : '已取消常驻');
+    };
+
+    var addBtn = $('d-fq-add');
+    if (addBtn) addBtn.onclick = function () {
+      addBtn.disabled = true;
+      ctl('freq front').then(function (r) {
+        addBtn.disabled = false;
+        var pkg = ((r.out || '').match(/PKG:([^\s]+)/) || [])[1];
+        if (!pkg) { toast('读不到前台应用，请先在游戏界面再回来'); return; }
+        ctl('freq app-add ' + pkg, true).then(function (r2) {
+          var o = (r2.out || '').trim();
+          toast(/^OK/.test(o) ? ('已添加 ' + pkg) : (o.replace(/^ERR:/, '') || '添加失败'));
+          refresh();
+        });
+      });
+    };
+
+    qsa('#fq-apps button[data-del]').forEach(function (b) {
+      b.onclick = function () {
+        var pkg = b.getAttribute('data-del');
+        ctl('freq app-del ' + pkg, true).then(function () { toast('已移除'); refresh(); });
+      };
+    });
+
+    var tBtn = $('d-fq-temp');
+    if (tBtn) tBtn.onclick = function () {
+      var seq = ['44', '46', '48', '50'];
+      var cur = tBtn.querySelector('.drow-a').textContent.replace(/[^\d]/g, '');
+      var i = seq.indexOf(cur);
+      var next = seq[(i + 1 + seq.length) % seq.length];
+      set('temp_limit', next, '温度阈值 ' + next + '℃');
+    };
+
+    var ap = $('d-fq-apply');
+    if (ap) ap.onclick = function () {
+      ctl('freq apply', true).then(function (r) {
+        toast(/^OK/.test((r.out || '').trim()) ? '已应用' : '应用失败');
+        refresh();
+      });
+    };
+    var rs = $('d-fq-restore');
+    if (rs) rs.onclick = function () {
+      ctl('freq restore', true).then(function () { toast('已恢复默认频率'); refresh(); });
+    };
+    var pb = $('d-fq-probe');
+    if (pb) pb.onclick = function () {
+      ctl('freq probe').then(function (r) {
+        var box = $('fq-probe-out');
+        if (!box) {
+          box = document.createElement('pre');
+          box.id = 'fq-probe-out';
+          box.className = 'probe-out is-show';
+          $('detail-body').appendChild(box);
+        }
+        box.textContent = (r.out || '（空）').trim();
+        box.classList.add('is-show');
+        toast('节点能力已导出');
+      });
+    };
+  }
+
   /* —— 游戏帧率 —— */
   function renderGameFpsDetail() {
     var meta = FEATURE_META['gamefps'];
@@ -972,7 +1167,8 @@
     'nexus-cache': renderCacheDetail,
     dex2oat: renderDexDetail,
     vulkan: renderVulkanDetail,
-    gamefps: renderGameFpsDetail
+    gamefps: renderGameFpsDetail,
+    gamefreq: renderGameFreqDetail
   };
 
   function openDetail(id) {
@@ -1055,6 +1251,18 @@
   function onFeatureToggle(id, enable, inp) {
     var item = inp.closest('.feature-item');
     var meta = FEATURE_META[id] || { name: id };
+    if (id === 'gamefreq') {
+      inp.disabled = true;
+      ctl('freq set enabled ' + (enable ? '1' : '0'), true).then(function (r) {
+        inp.disabled = false;
+        var ok = /^OK/.test((r.out || '').trim());
+        if (item) item.classList.toggle('is-off', !enable);
+        toast(ok ? (meta.name + (enable ? ' 已启用' : ' 已停用')) : '操作失败');
+        if (ok && state.features) state.features[id] = enable ? 'enabled' : 'disabled';
+        if (!ok) inp.checked = !enable;
+      });
+      return;
+    }
     if (id === 'gamefps') {
       inp.disabled = true;
       ctl('gamefps ' + (enable ? 'on' : 'off'), true).then(function (r) {
@@ -1293,6 +1501,17 @@
       var id = state.detailId;
       if (!id) return;
       var meta = FEATURE_META[id] || { name: id };
+      if (id === 'gamefreq') {
+        ctl('freq set enabled ' + (dsw.checked ? '1' : '0'), true).then(function (r) {
+          if (/^OK/.test((r.out || '').trim())) {
+            state.features[id] = dsw.checked ? 'enabled' : 'disabled';
+            toast(meta.name + (dsw.checked ? ' 已启用' : ' 已停用'));
+            loadFeatures();
+            setTimeout(function () { if (state.detailId === 'gamefreq') renderGameFreqDetail(); }, 700);
+          } else { toast('操作失败'); dsw.checked = !dsw.checked; }
+        });
+        return;
+      }
       if (id === 'gamefps') {
         ctl('gamefps ' + (dsw.checked ? 'on' : 'off'), true).then(function (r) {
           if (/^OK/.test((r.out || '').trim())) {

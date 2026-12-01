@@ -1,6 +1,6 @@
 id=LuciferNexus
 name=LuciferNexus
-version=v5.2.0
-versionCode=5200
+version=v5.3.0
+versionCode=5300
 author=LuciferNexus
-description=红米 K90 专属 · 骁龙 8 Elite 调度内核 · 四档温控 · 游戏帧率与机型伪装 · 充电协议直读与诊断 · Vulkan 1.4
+description=红米 K90 专属 · 骁龙 8 Elite 调度内核 · 四档温控 · 游戏帧率与机型伪装 · 充电协议直读 · 游戏定频 · Vulkan 1.4

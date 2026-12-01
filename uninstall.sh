@@ -102,6 +102,14 @@ if [ -f "$MODDIR/scripts/game/fps_unlock.sh" ]; then
     pkill -f "[f]ps_unlock.sh watch" 2>/dev/null || true
     echo "  已还原游戏帧率设置与机型属性"
 fi
+
+# ===================== 还原 CPU / GPU 定频 =====================
+# 定频会改写 scaling_min/max 与 GPU pwrlevel，卸载必须还原，否则设备一直锁频发热
+if [ -f "$MODDIR/scripts/freq/freq_ctl.sh" ]; then
+    pkill -f "[f]req_watch.sh start" 2>/dev/null || true
+    sh "$MODDIR/scripts/freq/freq_ctl.sh" restore >/dev/null 2>&1 || true
+    echo "  已还原 CPU/GPU 频率边界"
+fi
 # 移除伪装段：本模块写入的机型伪装不能让它在卸载后继续生效
 rm -f "$MODDIR/system.prop" 2>/dev/null || true
 
