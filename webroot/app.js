@@ -204,7 +204,9 @@
     logCat: '',
     detailId: '',
     bridge: 'unknown',   // unknown | ok | fail
-    busy: false
+    busy: false,
+    fpsTpl: '',
+    fpsFull: false
   };
 
   var PAGE_LOADERS = {
@@ -630,7 +632,7 @@
   };
 
   FEATURE_META['gamefps'] = {
-    name: '游戏帧率', desc: '解除和平精英等游戏的帧率白名单限制', tag: '游戏',
+    name: '游戏帧率', desc: '整机或仅游戏内伪装机型，解除帧率白名单', tag: '游戏',
     icon: '<path d="M4 16.5V9.8c0-.9.7-1.6 1.6-1.6h2.1c.5 0 1-.2 1.3-.6l1.4-1.6c.4-.4.9-.6 1.4-.6h3.4c.5 0 1 .2 1.4.6l1.4 1.6c.3.4.8.6 1.3.6h2.1c.9 0 1.6.7 1.6 1.6v6.7c0 .9-.7 1.6-1.6 1.6H5.6c-.9 0-1.6-.7-1.6-1.6Z" stroke="currentColor" stroke-width="1.5"/><circle cx="12" cy="13.2" r="3.1" stroke="currentColor" stroke-width="1.5"/><path d="M17.6 10.6h.01" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>'
   };
 
@@ -1194,6 +1196,117 @@
   }
 
   /* —— 游戏帧率 —— */
+  function hesc(x) {
+    return String(x == null ? '' : x)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+
+  // 中文字段走 base64 传给 shell，避开空格与引号被 sh -c 拆开
+  function b64enc(x) {
+    try {
+      var bytes = new TextEncoder().encode(x || '');
+      var bin = '';
+      for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      return btoa(bin);
+    } catch (e) { return ''; }
+  }
+
+  function sheetForm(title, fields, hint, onSubmit) {
+    var old = document.getElementById('lnx-sheet');
+    if (old && old.parentNode) old.parentNode.removeChild(old);
+
+    var mask = document.createElement('div');
+    mask.className = 'sheet-mask';
+    mask.id = 'lnx-sheet';
+
+    var inner = fields.map(function (f) {
+      if (f.type === 'seg') {
+        var btns = f.options.map(function (o) {
+          var on = String(o.value) === String(f.value);
+          return '<button type="button" data-val="' + hesc(o.value) + '"' +
+            (on ? ' class="is-on"' : '') + '>' + hesc(o.label) + '</button>';
+        }).join('');
+        return '<div class="sheet-field"><span class="sheet-label">' + hesc(f.label) + '</span>' +
+          '<div class="opt2 sheet-seg" data-key="' + hesc(f.key) + '">' + btns + '</div></div>';
+      }
+      return '<label class="sheet-field"><span class="sheet-label">' + hesc(f.label) +
+        (f.required ? '<i>*</i>' : '') + '</span>' +
+        '<input type="text" data-key="' + hesc(f.key) + '" value="' + hesc(f.value || '') +
+        '" placeholder="' + hesc(f.ph || '') + '" autocomplete="off" spellcheck="false"></label>';
+    }).join('');
+
+    mask.innerHTML = '<div class="sheet-panel">' +
+      '<div class="sheet-h"><b>' + hesc(title) + '</b>' +
+      '<button type="button" class="sheet-x">✕</button></div>' +
+      '<div class="sheet-body">' + inner +
+      (hint ? '<div class="sheet-hint">' + hint + '</div>' : '') + '</div>' +
+      '<div class="sheet-f"><button type="button" class="sheet-cancel">取消</button>' +
+      '<button type="button" class="sheet-ok">保存</button></div></div>';
+    document.body.appendChild(mask);
+    setTimeout(function () { mask.classList.add('show'); }, 10);
+
+    function close() {
+      mask.classList.remove('show');
+      setTimeout(function () {
+        if (mask.parentNode) mask.parentNode.removeChild(mask);
+      }, 220);
+    }
+
+    mask.querySelector('.sheet-x').onclick = close;
+    mask.querySelector('.sheet-cancel').onclick = close;
+    mask.addEventListener('click', function (e) { if (e.target === mask) close(); });
+
+    qsa('.sheet-seg', mask).forEach(function (seg) {
+      qsa('button', seg).forEach(function (b) {
+        b.onclick = function () {
+          qsa('button', seg).forEach(function (x) { x.classList.remove('is-on'); });
+          b.classList.add('is-on');
+        };
+      });
+    });
+
+    mask.querySelector('.sheet-ok').onclick = function () {
+      var vals = {};
+      qsa('input[data-key]', mask).forEach(function (i) {
+        vals[i.getAttribute('data-key')] = i.value.trim();
+      });
+      qsa('.sheet-seg', mask).forEach(function (seg) {
+        var on = seg.querySelector('.is-on');
+        vals[seg.getAttribute('data-key')] = on ? on.getAttribute('data-val') : '';
+      });
+      for (var k = 0; k < fields.length; k++) {
+        if (fields[k].required && !vals[fields[k].key]) {
+          toast('请填写' + fields[k].label);
+          var inp = mask.querySelector('input[data-key="' + fields[k].key + '"]');
+          if (inp) inp.focus();
+          return;
+        }
+      }
+      onSubmit(vals, close);
+    };
+
+    var first = mask.querySelector('input');
+    if (first) setTimeout(function () { first.focus(); }, 280);
+  }
+
+  // 模板行：id|label|group|risk|model|device|brand|full_default|note
+  function parseTplList(out) {
+    var list = [];
+    (out || '').split('\n').forEach(function (l) {
+      l = l.replace(/\r$/, '');
+      if (!l || l.indexOf('|') < 0) return;
+      var p = l.split('|');
+      if (p.length < 8 || !p[0]) return;
+      list.push({
+        id: p[0], label: p[1] || p[0], group: p[2] || '', risk: p[3] || 'high',
+        model: p[4] || '', device: p[5] || '', brand: p[6] || '',
+        full: p[7] === '1', note: p[8] || ''
+      });
+    });
+    return list;
+  }
+
   function renderGameFpsDetail() {
     var meta = FEATURE_META['gamefps'];
     ctl('gamefps get').then(function (r) {
@@ -1201,86 +1314,341 @@
       var spoof = m.SPOOF_CFG === '1';
       var active = m.SPOOF_ACTIVE === '1';
       var propOn = m.SPOOF_PROP === '1';
+      var needReboot = m.SPOOF_NEED_REBOOT === '1';
+      var mode = m.SPOOF_MODE === 'app' ? 'app' : 'global';
+      var zReady = m.ZYGISK_READY === '1';
+      var zOn = m.ZYGISK_ON === '1';
       var modelNow = m.MODEL || '未知';
-      var modelLabel = active ? modelNow + ' · 伪装中' : modelNow;
-      var stateText = !spoof ? '未开启' : (active ? '已生效' : (propOn ? '已写入 · 重启后生效' : '待写入'));
-      var html = heroHtml(meta.icon, '游戏帧率解锁', '当前机型：' + modelLabel) +
-        cardHtml('解锁方式',
-          specRow('系统刷新率', (m.REFRESH || '120') + ' Hz', true) +
-          specRow('游戏配置文件', (m.INI_COUNT || '0') + ' 个已改写') +
-          specRow('游戏进程', m.GAME_RUNNING === '1' ? '运行中' : '未运行') +
-          specRow('伪装状态', stateText, active),
-          '同时做两件事：锁定系统 120Hz；改写和平精英的帧率配置，把各画质档上限拉到 120。' +
-          '游戏首次启动后配置文件才会生成，若显示 0 个请先开一局游戏再点「立即应用」。') +
-        cardHtml('机型伪装（高级）',
-          '<div class="opt2" id="spoof-opt">' +
-            '<button data-spoof="0" class="' + (spoof ? '' : 'is-on') + '">关闭<small>默认，推荐</small></button>' +
-            '<button data-spoof="1" class="' + (spoof ? 'is-on' : '') + '">开启<small>重启生效</small></button>' +
-          '</div>',
-          '游戏按机型白名单决定帧率档位，读的是游戏进程启动那一刻的 Build 字段。' +
-          '系统在开机时就把机型写进 zygote 缓存，所以运行中改属性对已启动的游戏无效。' +
-          '开启后会写入 system.prop，必须重启一次，让系统在游戏进程启动前读到 ' +
-          (m.SPOOF_MODEL || '目标机型') + '。' +
-          '重启后全局生效，相机、银行类应用也会看到伪装机型；不用时请关闭并再重启一次。') +
-        cardHtml('操作',
-          rowHtml('d-fps-apply', '立即应用', '改写游戏配置并锁定刷新率') +
-          rowHtml('d-reboot', '重启设备', spoof && !active ? '让伪装机型生效' : '重启以应用系统属性') +
-          rowHtml('d-fps-restore', '还原', '恢复系统刷新率与机型'));
-      detailShell(meta, html);
-      qsa('#spoof-opt button').forEach(function (b) {
-        b.onclick = function () {
-          var v = b.getAttribute('data-spoof');
-          if (b.disabled) return;
-          b.disabled = true;
-          ctl('gamefps spoof ' + (v === '1' ? 'on' : 'off'), true).then(function (r) {
-            b.disabled = false;
-            var out = (r.out || '').trim();
-            if (!/^OK/.test(out)) {
-              var gext = (out.match(/EXT=(\d)\/(\d)/) || []);
-              var gtpl = (out.match(/TPL=(\d)\/(\d)/) || []);
-              var extW = gext[2], tplW = gtpl[2];
-              var hint = extW === '1' ? '外置可写但仍失败，请查看日志' :
-                         (tplW === '1' ? '外置不可写，已回退模板' : '外置与模板均不可写');
-              toast('写入失败：' + hint + ' EXT=' + (gext[1] || '?') + '/' + (extW || '?') +
-                    ' TPL=' + (gtpl[1] || '?') + '/' + (tplW || '?'));
-              return;
-            }
-            // 回读确认，避免"看似成功、重进又关"
-            ctl('gamefps get').then(function (r2) {
-              var mm = kv(r2.out);
-              var real = mm.SPOOF_CFG === '1';
-              qsa('#spoof-opt button').forEach(function (x) { x.classList.remove('is-on'); });
-              var tgt = document.querySelector('#spoof-opt button[data-spoof="' + (real ? '1' : '0') + '"]');
-              if (tgt) tgt.classList.add('is-on');
-              if (real === (v === '1')) {
-                if (v === '1') {
-                  toast(mm.SPOOF_ACTIVE === '1' ? '伪装已生效' : '已写入 system.prop，重启手机后对游戏生效');
+      var curTpl = m.SPOOF_TPL || '';
+      var curFull = m.SPOOF_FULL === '1';
+      var stateText;
+      if (!spoof) stateText = '未开启';
+      else if (mode === 'app') stateText = active ? '已生效 · 仅游戏进程' : '待应用';
+      else if (needReboot) stateText = '已写入 · 重启后生效';
+      else if (active) stateText = '已生效';
+      else stateText = propOn ? '未生效 · 请检查日志' : '待写入';
+
+      ctl('gamefps templates').then(function (tr) {
+        var tpls = parseTplList(tr.out);
+        if (!tpls.length) {
+          detailShell(meta, heroHtml(meta.icon, '游戏帧率解锁', '当前机型：' + modelNow) +
+            cardHtml('机型模板', '<div class="dcard-note">未找到模板文件，请重装模块后再试。</div>'));
+          return;
+        }
+
+        // 内置同品牌模板排前面，自定义模板其次，跨品牌电竞机型最后
+        tpls.sort(function (a, b) {
+          function w(t) {
+            if (t.group === 'custom') return 1;
+            return t.risk === 'low' ? 0 : 2;
+          }
+          return w(a) - w(b);
+        });
+        // 优先沿用本次会话里选中的模板（新建/切换后重渲染不被已保存配置覆盖）
+        var pick = null;
+        if (state.fpsTpl) tpls.forEach(function (t) { if (t.id === state.fpsTpl) pick = t; });
+        if (!pick) tpls.forEach(function (t) { if (t.id === curTpl) pick = t; });
+        if (!pick) pick = tpls[0];
+        state.fpsTpl = pick.id;
+        state.fpsFull = spoof && pick.id === curTpl ? curFull : pick.full;
+
+        function tplOf(id) {
+          var t = null;
+          tpls.forEach(function (x) { if (x.id === id) t = x; });
+          return t;
+        }
+
+        function tplCards() {
+          var html = tpls.map(function (t) {
+            var on = t.id === state.fpsTpl;
+            var tag = t.risk === 'low'
+              ? '<span class="tpl-tag low">同品牌</span>'
+              : '<span class="tpl-tag high">跨品牌</span>';
+            return '<button class="tpl-card' + (on ? ' is-on' : '') + '" data-tpl="' + hesc(t.id) + '">' +
+              tag +
+              '<b>' + hesc(t.label) + '</b>' +
+              '<small>' + hesc(t.model) + '</small>' +
+            '</button>';
+          }).join('');
+          html += '<button class="tpl-card tpl-add" id="fps-tpl-add">' +
+            '<b>＋ 自定义</b><small>填入机型参数</small></button>';
+          return html;
+        }
+
+        function targetRows() {
+          var t = tplOf(state.fpsTpl);
+          if (!t) return '';
+          var applied = spoof && state.fpsTpl === curTpl;
+          var appliedText = applied
+            ? (mode === 'app' ? (active ? '已生效' : '待应用')
+              : (needReboot ? '已应用 · 等待重启' : '已生效'))
+            : '未应用 · 当前生效 ' + (m.SPOOF_TPL_LABEL || curTpl);
+          var rows = specRow('目标机型', hesc(t.label), true) +
+            specRow('型号 / 代号', hesc(t.model) + (t.device ? ' / ' + hesc(t.device) : '')) +
+            specRow('品牌 / 厂商', hesc(t.brand) || '保持真机') +
+            specRow('完整伪装', state.fpsFull ? '开 · 品牌与厂商一起改' : '关 · 保留真机品牌');
+          if (spoof) rows += specRow('选择状态', appliedText, applied);
+          return '<div class="tpl-target-box">' + rows + '</div>';
+        }
+
+        function pkgBox() {
+          if (mode !== 'app') return '';
+          var pkgs = (m.APP_PKGS || '').split(',').filter(function (x) { return !!x; });
+          var chips = pkgs.map(function (p) {
+            return '<span class="freq-chip"><span>' + hesc(p) + '</span>' +
+              '<button data-pkg="' + hesc(p) + '">✕</button></span>';
+          }).join('');
+          var warn = !zReady ? '模块内没有 Zygisk 组件，请重装完整包。'
+            : (!zOn ? '未检测到 Zygisk。per-app 模式需要先在 Magisk / KernelSU 中启用 Zygisk 并重启，否则伪装不会生效。' : '');
+          return '<div class="dcard-sub">生效游戏</div>' +
+            '<div class="freq-apps" id="fps-pkgs">' +
+              (chips || '<span class="freq-empty">还没有添加游戏</span>') + '</div>' +
+            '<button class="mini-add" id="fps-pkg-add">＋ 添加游戏包名</button>' +
+            (warn ? '<div class="dcard-note warn-note">' + warn + '</div>' : '');
+        }
+
+        function paint() {
+          var row = $('fps-tpl-row');
+          if (row) row.innerHTML = tplCards();
+          var box = $('fps-target');
+          if (box) box.innerHTML = targetRows();
+          var fo = $('fps-full-opt');
+          if (fo) {
+            qsa('button', fo).forEach(function (b) {
+              b.classList.toggle('is-on', b.getAttribute('data-full') === (state.fpsFull ? '1' : '0'));
+              b.onclick = function () {
+                state.fpsFull = b.getAttribute('data-full') === '1';
+                paint();
+              };
+            });
+          }
+          qsa('#fps-tpl-row .tpl-card').forEach(function (b) {
+            if (b.id === 'fps-tpl-add') return;
+            b.onclick = function () {
+              var id = b.getAttribute('data-tpl');
+              var t = tplOf(id);
+              if (!t) return;
+              state.fpsTpl = id;
+              state.fpsFull = t.full;
+              paint();
+            };
+          });
+          // 删除入口只对自定义模板显示，放在卡片最底部，避免夹在两组分段中间
+          var delBox = $('fps-del-box');
+          if (delBox) {
+            var ct = tplOf(state.fpsTpl);
+            delBox.innerHTML = (ct && ct.group === 'custom')
+              ? '<button class="tpl-remove" id="fps-tpl-del">删除这个自定义模板</button>' : '';
+            var delBtn = $('fps-tpl-del');
+            if (delBtn) delBtn.onclick = function () {
+              var id = state.fpsTpl;
+              var lb = (tplOf(id) || {}).label || id;
+              if (!confirm('删除自定义模板「' + lb + '」？')) return;
+              ctl('gamefps tpl-del ' + id, true).then(function (res) {
+                var out = (res.out || '').trim();
+                if (/^OK/.test(out)) {
+                  toast('已删除模板');
+                  state.fpsTpl = '';
+                  setTimeout(function () { if (state.detailId === 'gamefps') renderGameFpsDetail(); }, 500);
                 } else {
-                  toast('已关闭伪装，重启后完全还原');
+                  toast('删除失败');
                 }
-                // 状态行要跟着变，否则用户看到"未开启"会以为没生效
-                setTimeout(function () {
-                  if (state.detailId === 'gamefps') renderGameFpsDetail();
-                }, 600);
+              });
+            };
+          }
+          var add = $('fps-tpl-add');
+          if (add) add.onclick = openTplForm;
+          // 选中卡片横向居中，避免默认模板排在第三张时被裁掉（只动横向，不跳页）
+          var rowEl = $('fps-tpl-row');
+          var on = rowEl && rowEl.querySelector('.tpl-card.is-on');
+          if (rowEl && on) {
+            rowEl.scrollLeft = on.offsetLeft - (rowEl.clientWidth - on.offsetWidth) / 2;
+          }
+        }
+
+        function openTplForm() {
+          var id = 'c' + Date.now().toString(36);
+          sheetForm('新建机型模板', [
+            { key: 'label', label: '显示名称', ph: '例如 REDMAGIC 10 Pro', required: true },
+            { key: 'model', label: '型号 ro.product.model', ph: '例如 NX789J', required: true },
+            { key: 'device', label: '设备代号 ro.product.device', ph: '例如 nx789j' },
+            { key: 'brand', label: '品牌 ro.product.brand', ph: '例如 nubia' },
+            { key: 'manufacturer', label: '厂商 ro.product.manufacturer', ph: '留空沿用品牌' },
+            { key: 'marketname', label: '市场名（可选）', ph: '例如 REDMAGIC 10 Pro' },
+            { key: 'risk', label: '风险标记', type: 'seg', value: 'high', options: [
+              { value: 'low', label: '同品牌' }, { value: 'high', label: '跨品牌' }
+            ] }
+          ], '型号与代号要成对填写：只改型号、代号仍是真机时，部分游戏会判为不一致继续锁帧。保存后直接选中即可应用。',
+          function (v, close) {
+            var cmd = 'gamefps tpl-save id=' + id +
+              ' label=' + b64enc(v.label) + ' model=' + b64enc(v.model) +
+              ' device=' + b64enc(v.device) + ' brand=' + b64enc(v.brand) +
+              ' manufacturer=' + b64enc(v.manufacturer) + ' marketname=' + b64enc(v.marketname) +
+              ' risk=' + v.risk + ' full=' + (v.risk === 'high' ? '1' : '0');
+            ctl(cmd, true).then(function (res) {
+              var out = (res.out || '').trim();
+              if (/^OK/.test(out)) {
+                close();
+                toast('模板已保存');
+                state.fpsTpl = id;
+                setTimeout(function () { if (state.detailId === 'gamefps') renderGameFpsDetail(); }, 500);
               } else {
-                toast('写入未生效：请检查 /data/adb/LuciferNexus/config 是否可写');
+                toast('保存失败：' + out.replace(/^ERR:/, '').slice(0, 50));
               }
             });
           });
+        }
+
+        function openPkgForm() {
+          sheetForm('添加游戏', [
+            { key: 'pkg', label: '应用包名', ph: 'com.xxx.yyy', required: true }
+          ], '包名可在应用信息里查看。系统会自动覆盖该应用的子进程（包名:remote）。',
+          function (v, close) {
+            var p = (v.pkg || '').replace(/\s/g, '');
+            if (p.indexOf('.') < 0) { toast('包名格式不对'); return; }
+            ctl('gamefps pkgs add ' + p, true).then(function (res) {
+              var out = (res.out || '').trim();
+              if (/^OK/.test(out)) {
+                close();
+                toast('已添加');
+                setTimeout(function () { if (state.detailId === 'gamefps') renderGameFpsDetail(); }, 500);
+              } else {
+                toast('添加失败');
+              }
+            });
+          });
+        }
+
+        function setMode(next) {
+          if (next === mode) return;
+          var tip = next === 'app'
+            ? '切到「仅游戏内」？会撤掉整机的机型伪装，只对白名单游戏生效。'
+            : '切到「整机生效」？重启后全系统都会读到伪装后的机型。';
+          if (!confirm(tip)) return;
+          ctl('gamefps mode ' + next, true).then(function (res) {
+            var out = (res.out || '').trim();
+            if (/^OK/.test(out)) {
+              toast(next === 'app' ? '已切到仅游戏内生效' : '已切到整机生效');
+              setTimeout(function () { if (state.detailId === 'gamefps') renderGameFpsDetail(); }, 600);
+            } else {
+              toast('切换失败：' + out.replace(/^ERR:/, '').slice(0, 50));
+            }
+          });
+        }
+
+        var modeSeg = '<div class="dcard-sub">生效范围</div>' +
+          '<div class="opt2" id="fps-mode-opt">' +
+            '<button data-mode="global"' + (mode === 'global' ? ' class="is-on"' : '') +
+              '>整机生效<small>重启后全系统</small></button>' +
+            '<button data-mode="app"' + (mode === 'app' ? ' class="is-on"' : '') +
+              '>仅游戏内<small>Zygisk · 即时生效</small></button>' +
+          '</div>' + pkgBox() + '<div id="fps-del-box"></div>';
+
+        var html = heroHtml(meta.icon, '游戏帧率解锁',
+            '当前机型：' + modelNow + (active ? (mode === 'app' ? ' · 游戏内伪装' : ' · 伪装中') : '')) +
+          cardHtml('解锁方式',
+            specRow('系统刷新率', (m.REFRESH || '120') + ' Hz', true) +
+            specRow('游戏配置文件', (m.INI_COUNT || '0') + ' 个已改写') +
+            specRow('游戏进程', m.GAME_RUNNING === '1' ? '运行中' : '未运行') +
+            specRow('伪装状态', stateText, active),
+            '锁定系统高刷；改写和平精英的帧率配置，把各画质档上限拉到 120。' +
+            '游戏首次启动后配置文件才会生成，若显示 0 个请先开一局再点「立即应用」。') +
+          cardHtml('机型伪装',
+            specRow('当前机型', modelNow) +
+            '<div class="tpl-row" id="fps-tpl-row"></div>' +
+            '<div id="fps-target"></div>' +
+            '<div class="opt2 tpl-full" id="fps-full-opt">' +
+              '<button data-full="0">仅改机型<small>保留品牌，风险较小</small></button>' +
+              '<button data-full="1">完整伪装<small>品牌 / 厂商一起改</small></button>' +
+            '</div>' + modeSeg,
+            '游戏按机型白名单开放帧率，读的是进程启动那一刻的 Build 字段。' +
+            '整机生效开机注入、需重启；仅游戏内在进程启动时改写，即时生效且其它应用无感。' +
+            '跨品牌模板会连品牌与厂商一起改，云服务 / 相机 / 支付可能识别为其他机型；' +
+            '指纹保持真机不变，关闭伪装即可还原。') +
+          cardHtml('操作',
+            rowHtml('d-fps-apply-tpl', '应用所选模板',
+              mode === 'app' ? '写入 per-app 配置，下次启动游戏生效' : '写入 system.prop，重启后对游戏生效') +
+            (mode === 'global' ? rowHtml('d-reboot', '重启设备', spoof && needReboot ? '让伪装机型生效' : '重启以应用系统属性') : '') +
+            rowHtml('d-fps-off-tpl', '关闭伪装', '移除伪装配置并还原真机属性') +
+            rowHtml('d-fps-apply', '立即应用帧率配置', '锁定刷新率并改写游戏配置') +
+            rowHtml('d-fps-restore', '还原帧率配置', '恢复系统刷新率与游戏配置'));
+
+        detailShell(meta, html);
+        paint();
+
+        qsa('#fps-mode-opt button').forEach(function (b) {
+          b.onclick = function () { setMode(b.getAttribute('data-mode')); };
+        });
+        qsa('#fps-pkgs .freq-chip button').forEach(function (b) {
+          b.onclick = function () {
+            var p = b.getAttribute('data-pkg');
+            if (!confirm('移除 ' + p + '？')) return;
+            ctl('gamefps pkgs del ' + p, true).then(function (res) {
+              if (/^OK/.test((res.out || '').trim())) {
+                toast('已移除');
+                setTimeout(function () { if (state.detailId === 'gamefps') renderGameFpsDetail(); }, 500);
+              } else toast('移除失败');
+            });
+          };
+        });
+        var pa = $('fps-pkg-add');
+        if (pa) pa.onclick = openPkgForm;
+
+        var applyTpl = $('d-fps-apply-tpl');
+        if (applyTpl) applyTpl.onclick = function () {
+          if (applyTpl.disabled) return;
+          var t = tplOf(state.fpsTpl);
+          var tip = t && t.risk === 'high' && !state.fpsFull
+            ? '当前是跨品牌模板，未开完整伪装时 model 与品牌会不一致，游戏仍可能锁帧。继续？'
+            : (mode === 'app' ? '写入 per-app 伪装？下次启动游戏时生效，无需重启。'
+              : '写入机型伪装？需要重启一次才对游戏生效。');
+          if (!confirm(tip)) return;
+          applyTpl.disabled = true;
+          ctl('gamefps spoof on ' + state.fpsTpl + ' ' + (state.fpsFull ? '1' : '0'), true).then(function (res) {
+            applyTpl.disabled = false;
+            var out = (res.out || '').trim();
+            if (/^OK/.test(out)) {
+              toast(mode === 'app'
+                ? '已写入，重新打开游戏即生效'
+                : '已写入 ' + (t ? t.label : state.fpsTpl) + '，重启后生效');
+              setTimeout(function () { if (state.detailId === 'gamefps') renderGameFpsDetail(); }, 700);
+            } else {
+              toast('写入失败：' + out.replace(/^ERR:/, '').slice(0, 60));
+            }
+          });
+        };
+
+        var offTpl = $('d-fps-off-tpl');
+        if (offTpl) offTpl.onclick = function () {
+          if (offTpl.disabled) return;
+          if (!confirm('关闭机型伪装？整机模式重启后恢复真机型号。')) return;
+          offTpl.disabled = true;
+          ctl('gamefps spoof off', true).then(function (res) {
+            offTpl.disabled = false;
+            if (/^OK/.test((res.out || '').trim())) {
+              toast('已关闭伪装');
+              setTimeout(function () { if (state.detailId === 'gamefps') renderGameFpsDetail(); }, 700);
+            } else {
+              toast('关闭失败，请查看日志');
+            }
+          });
+        };
+
+        var rb = $('d-reboot');
+        if (rb) rb.onclick = function () {
+          if (!confirm('重启设备以应用机型伪装？')) return;
+          ctl('reboot', true).then(function () { toast('设备将在 2 秒后重启'); });
+        };
+
+        var a = $('d-fps-apply');
+        if (a) a.onclick = function () {
+          ctl('gamefps apply', true).then(function () { toast('已应用'); setTimeout(renderGameFpsDetail, 900); });
+        };
+        var c = $('d-fps-restore');
+        if (c) c.onclick = function () {
+          ctl('gamefps off', true).then(function () { toast('已还原'); setTimeout(renderGameFpsDetail, 900); });
         };
       });
-      var a = $('d-fps-apply'), c = $('d-fps-restore');
-      var rb = $('d-reboot');
-      if (rb) rb.onclick = function () {
-        if (!confirm('重启设备以应用机型伪装？重启期间模块会重新加载。')) return;
-        ctl('reboot', true).then(function () { toast('设备将在 2 秒后重启'); });
-      };
-      if (a) a.onclick = function () {
-        ctl('gamefps apply', true).then(function () { toast('已应用'); setTimeout(renderGameFpsDetail, 900); });
-      };
-      if (c) c.onclick = function () {
-        ctl('gamefps off', true).then(function () { toast('已还原'); setTimeout(renderGameFpsDetail, 900); });
-      };
     });
   }
 

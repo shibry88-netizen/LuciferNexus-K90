@@ -1980,6 +1980,7 @@ done
 # 该文件与 dex2oat 调优共用，因此只写 "# >>> spoof >>>" 标记段。
 _SPOOF_CONF="/data/adb/LuciferNexus/config/game_fps.conf"
 _SPOOF_ON=0
+_SPOOF_MODE="global"
 if [ -f "$_SPOOF_CONF" ]; then
     while IFS= read -r _ln || [ -n "$_ln" ]; do
         case "$_ln" in
@@ -1988,9 +1989,12 @@ if [ -f "$_SPOOF_CONF" ]; then
                 _f="${_v%"${_v#?}"}"
                 [ "$_f" = "1" ] && _SPOOF_ON=1
                 ;;
+            spoof_mode=*) _SPOOF_MODE="${_ln#*=}" ;;
         esac
     done < "$_SPOOF_CONF"
 fi
+# per-app 模式不写全局段，交给 Zygisk 在游戏进程内处理
+case "$_SPOOF_MODE" in app*) _SPOOF_ON=0 ;; esac
 # 先摘掉旧 spoof 段（保留 dex2oat 段）
 if [ -f "$MODPATH/system.prop" ]; then
     _SP_TMP="$MODPATH/system.prop.inst"
@@ -2006,9 +2010,12 @@ if [ -f "$MODPATH/system.prop" ]; then
     mv -f "$_SP_TMP" "$MODPATH/system.prop" 2>/dev/null
 fi
 if [ "$_SPOOF_ON" = "1" ] && [ -f "$MODPATH/scripts/game/spoof.prop" ]; then
+    # 优先复用 WebUI 按模板生成的外置属性文件，覆盖安装不丢用户选择的机型
+    _SPOOF_SRC="/data/adb/LuciferNexus/config/spoof.prop"
+    [ -f "$_SPOOF_SRC" ] || _SPOOF_SRC="$MODPATH/scripts/game/spoof.prop"
     {
         echo "# >>> spoof >>>"
-        cat "$MODPATH/scripts/game/spoof.prop"
+        cat "$_SPOOF_SRC"
         echo "# <<< spoof <<<"
     } >> "$MODPATH/system.prop" 2>/dev/null
     log_ok "机型伪装: 已按配置写入 system.prop"

@@ -17,10 +17,12 @@ MODDIR=${0%/*}
 
 CONF="/data/adb/LuciferNexus/config/game_fps.conf"
 SPOOF="0"
+MODE="global"
 if [ -f "$CONF" ]; then
     while IFS= read -r ln || [ -n "$ln" ]; do
         case "$ln" in
             fps_spoof=*) SPOOF="${ln#*=}" ;;
+            spoof_mode=*) MODE="${ln#*=}" ;;
         esac
     done < "$CONF"
 fi
@@ -29,7 +31,13 @@ fi
 FIRST="${SPOOF%"${SPOOF#?}"}"
 [ "$FIRST" = "1" ] || SPOOF="0"
 
-SRC="$MODDIR/scripts/game/spoof.prop"
+# 仅游戏内模式由 Zygisk 在进程里改，绝不能写全局 system.prop，
+# 否则重启后整机都被伪装，per-app 就失去意义了。
+case "$MODE" in app*) SPOOF="0" ;; esac
+
+# 优先用 WebUI 按模板生成的外置属性文件；升级/首次安装时回退模块内示例
+SRC="/data/adb/LuciferNexus/config/spoof.prop"
+[ -f "$SRC" ] || SRC="$MODDIR/scripts/game/spoof.prop"
 DST="$MODDIR/system.prop"
 TMP="${DST}.pfstmp"
 [ -f "$SRC" ] || exit 0

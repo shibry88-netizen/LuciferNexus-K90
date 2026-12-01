@@ -1,15 +1,26 @@
 #!/system/bin/sh
 # ─────────────────────────────────────────────────────────────
-# 游戏帧率解锁（和平精英 / 和平精英亚运版）
+# 游戏帧率解锁（和平精英 / 王者荣耀等）
 # 思路取自 GitHub 同类方案（ahkehra/GameUnlocker、yadavnikhil03/GameUnlocker）：
 #   游戏按「机型白名单」决定开放哪一档帧率，白名单外的机型最高只能选 60 帧。
-# 本模块做三层处理，全部可独立开关，且不依赖 Zygisk：
-#   1) 系统层：强制 120Hz 刷新率，关闭智能切换
-#   2) 游戏层：改写 UE4 的 UserCustom.ini，把各画质档的帧率上限拉到 120
-#   3) 伪装层（默认关闭）：游戏运行期间把机型属性伪装成已适配机型，退出即还原
-# 用法: fps_unlock.sh status | apply | restore | watch
+# 本脚本做三层处理，全部可独立开关，且不依赖 Zygisk：
+#   1) 系统层：强制高刷新率，关闭智能切换
+#   2) 游戏层：改写 UE4 的 UserCustom.ini，把各画质档的帧率上限拉高
+#   3) 伪装层：按机型模板伪装 Build 字段（写入 system.prop，重启后由
+#      框架在 zygote 启动前应用），关闭后还原
+#
+# 伪装模板放在 scripts/game/spoof_templates/*.conf，
+# 用户自定义模板放 /data/adb/LuciferNexus/config/spoof_templates/（同名覆盖内置）。
+# 用法: fps_unlock.sh status|apply|restore|watch|templates
+#       fps_unlock.sh spoof on <模板id> [full] | spoof off
+#       fps_unlock.sh set <key> <value>
 # ─────────────────────────────────────────────────────────────
 SELF=${0%/*}
+# 相对路径调用时先取绝对路径，否则 MODDIR 会算成 "scripts"，模板全部读不到
+case "$SELF" in
+    /*) ;;
+    *) SELF=$(cd "$SELF" 2>/dev/null && pwd) ;;
+esac
 MODDIR=${SELF%/*/*}
 # 执行桥下 $0 可能不可靠；以 module.prop 为锚点探测真实模块目录
 if [ ! -f "$MODDIR/module.prop" ]; then
@@ -20,14 +31,24 @@ fi
 [ -n "$MODDIR" ] && [ -f "$MODDIR/module.prop" ] || MODDIR="/data/adb/modules/LuciferNexus"
 LOG_FILE="$MODDIR/log/gamefps.log"
 DATA_DIR="/data/adb/LuciferNexus"
-EXT_CONF="$DATA_DIR/config/game_fps.conf"
+CONF_DIR="$DATA_DIR/config"
+EXT_CONF="$CONF_DIR/game_fps.conf"
 TPL_CONF="$MODDIR/scripts/game/fps_config.conf"
+TPL_DIR="$MODDIR/scripts/game/spoof_templates"
+USER_TPL_DIR="$CONF_DIR/spoof_templates"
+SPOOF_PROP_SRC="$CONF_DIR/spoof.prop"
+SPOOF_PROP_DST="$MODDIR/system.prop"
+APP_CONF="$CONF_DIR/spoof_app.conf"
+ORIG_PROPS="$DATA_DIR/state/spoof_orig.conf"
+STATE_SPOOF="$DATA_DIR/state/fps_spoof_on"
+STATE_BOOT="$DATA_DIR/state/spoof_boot_id"
+DEF_PKGS="com.tencent.tmgp.pubgmhd,com.tencent.tmgp.sgame"
 
 # 配置外置：实际生效的是 /data/adb/LuciferNexus/config/game_fps.conf，
 # 模块目录内只保留默认模板。模块目录可能只读 / 重刷被覆盖，写进去会"看似成功、重启丢失"。
 resolve_conf() {
     if [ -f "$EXT_CONF" ]; then echo "$EXT_CONF"; return 0; fi
-    mkdir -p "$DATA_DIR/config" 2>/dev/null
+    mkdir -p "$CONF_DIR" 2>/dev/null
     if [ -f "$TPL_CONF" ]; then
         if cp -f "$TPL_CONF" "$EXT_CONF" 2>/dev/null && [ -f "$EXT_CONF" ]; then
             echo "$EXT_CONF"; return 0
@@ -37,15 +58,14 @@ resolve_conf() {
     echo "$EXT_CONF"
 }
 CONF=$(resolve_conf)
+mkdir -p "$CONF_DIR" "$DATA_DIR/state" "$MODDIR/log" 2>/dev/null
 
-# 纯 shell 取值：从 "key=value" 里取 value，只保留首尾数字字符。
-# 零外部命令依赖（不调用 cut/tr/sed/awk）——这是真机 toybox 上"写入失败"的根因：
-# tr -d '\015' 会把 \015 当字面字符删除，把值 "1" 删空。
-# 实现：用参数展开去掉 = 前缀，再用 case 逐字符剔除非数字（含 CR、空格）。
+# 纯 shell 取值：从 "key=value" 里取 value，只保留数字字符。
+# 零外部命令依赖（不调用 cut/tr/sed/awk）——这是真机 toybox 上"写入失败"的根因。
 digits_of() {
     local s="$1" o="" c
     while [ -n "$s" ]; do
-        c="${s%${s#?}}"      # 取首字符：去掉「去掉首字符后的剩余」
+        c="${s%${s#?}}"      # 取首字符
         s="${s#?}"           # 去掉首字符
         case "$c" in
             0|1|2|3|4|5|6|7|8|9) o="${o}${c}" ;;
@@ -59,6 +79,7 @@ cfg_line_val() {
     local file="$1" key="$2" line val=""
     [ -f "$file" ] || { printf ''; return 0; }
     while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$(printf '\r')}"
         case "$line" in
             "${key}="*) val="${line#${key}=}" ;;
         esac
@@ -66,203 +87,205 @@ cfg_line_val() {
     printf '%s' "$val"
 }
 
-cfgval() {
-    # 读的是整行 "key=value"，先取 = 后，再提数字
-    local v="${1#*=}"
-    digits_of "$v"
+# 数字型配置（只提数字，兼容旧调用）
+cfgval() { digits_of "${1#*=}"; }
+cfg() {
+    local v
+    v=$(cfgval "$(cfg_line_val "$CONF" "$1")")
+    [ -n "$v" ] && echo "$v" || echo "$2"
 }
 
-# 最可靠的写入：用 read 读取现值 → printf 重定向重建整个文件 → 用 read 回读校验。
-# 全程除 mkdir/dd 外不依赖外部命令，且回读与写入用同一套解析，杜绝假失败。
-write_cfg() {
-    local k="$1" v="$2" f unlock spoof chk
-    for f in "$EXT_CONF" "$TPL_CONF"; do
-        mkdir -p "${f%/*}" 2>/dev/null
-        unlock=$(cfgval "$(cfg_line_val "$f" fps_unlock)")
-        spoof=$(cfgval "$(cfg_line_val "$f" fps_spoof)")
-        [ -z "$unlock" ] && unlock=1
-        [ -z "$spoof" ] && spoof=0
-        [ "$k" = "fps_unlock" ] && unlock="$v"
-        [ "$k" = "fps_spoof" ] && spoof="$v"
-        if printf '# game fps config\nfps_unlock=%s\nfps_spoof=%s\n' "$unlock" "$spoof" > "$f" 2>/dev/null; then
-            chk=$(cfgval "$(cfg_line_val "$f" "$k")")
-            [ "$chk" = "$v" ] && { CONF="$f"; return 0; }
-        fi
-    done
-    return 1
-}
+# 字符串型配置（原样返回）
+cfg_get() { cfg_line_val "$CONF" "$1"; }
 
-# 诊断：输出各路径存在/可写状态与当前值，供 UI 失败时展示根因
-do_diag() {
-    echo "MODDIR:$MODDIR"
-    echo "EXT:$EXT_CONF:$([ -f "$EXT_CONF" ] && echo 1 || echo 0):$([ -w "$EXT_CONF" ] && echo 1 || echo 0)"
-    echo "TPL:$TPL_CONF:$([ -f "$TPL_CONF" ] && echo 1 || echo 0):$([ -w "$TPL_CONF" ] && echo 1 || echo 0)"
-    echo "DIR:$DATA_DIR/config:$([ -d "$DATA_DIR/config" ] && echo 1 || echo 0):$([ -w "$DATA_DIR/config" ] && echo 1 || echo 0)"
-    echo "SPOOF:$(cfg fps_spoof 0)"
-    echo "UNLOCK:$(cfg fps_unlock 1)"
+# 通用写配置：保留其它键，只替换目标键，写完回读校验
+cfg_set() {
+    local k="$1" v="$2" f="$CONF" tmp="${CONF}.tmp" ln found=0
+    mkdir -p "${f%/*}" 2>/dev/null
+    if [ ! -f "$f" ]; then
+        printf '# game fps config\n' > "$f" 2>/dev/null || return 1
+    fi
+    : > "$tmp" 2>/dev/null || return 1
+    while IFS= read -r ln || [ -n "$ln" ]; do
+        ln="${ln%$(printf '\r')}"
+        case "$ln" in
+            "$k="*) printf '%s=%s\n' "$k" "$v" >> "$tmp"; found=1 ;;
+            *) printf '%s\n' "$ln" >> "$tmp" ;;
+        esac
+    done < "$f"
+    [ "$found" = 1 ] || printf '%s=%s\n' "$k" "$v" >> "$tmp"
+    mv -f "$tmp" "$f" 2>/dev/null || { rm -f "$tmp"; return 1; }
+    [ "$(cfg_line_val "$f" "$k")" = "$v" ]
 }
-PKG_MAIN="com.tencent.tmgp.pubgmhd"
-PKG_QQ="com.tencent.tmgp.sgame"
-# 状态文件放外置目录，模块目录可能只读
-STATE_SPOOF="$DATA_DIR/.fps_spoof_on"
-BACKUP_DIR="$MODDIR/scripts/game/.backup"
-# 伪装属性模板 → 模块根目录的 system.prop（由框架在 post-fs-data 阶段应用）
-SPOOF_PROP_SRC="$MODDIR/scripts/game/spoof.prop"
-SPOOF_PROP_DST="$MODDIR/system.prop"
-ORIG_PROPS="$MODDIR/.orig_props"
-# 需要伪装 / 还原的全部属性（含分区变体，游戏会交叉校验 model 与 device）
-SPOOF_KEYS="ro.product.model ro.product.marketname ro.product.device ro.product.name ro.build.product
-ro.product.system.model ro.product.system.device ro.product.system.name
-ro.product.vendor.model ro.product.vendor.device ro.product.vendor.name
-ro.product.odm.model ro.product.odm.device ro.product.odm.name
-ro.product.product.model ro.product.product.device ro.product.product.name"
-
-# 目标伪装机型：REDMI K90 Ultra（代号 warsaw，型号 2604FRK1EC）
-# 骁龙 8 Elite + 165Hz 高刷游戏手机，与 K90 同为 Adreno 830 平台，
-# 比小米14(8 Gen 3)更接近真机，游戏校验 GPU 平台时不易穿帮，且本身在高帧白名单内。
-SPOOF_MODEL="2604FRK1EC"
-SPOOF_MARKET="REDMI K90 Ultra"
-SPOOF_DEVICE="warsaw"
-SPOOF_PRODUCT="warsaw"
 
 logf() {
     mkdir -p "$MODDIR/log" 2>/dev/null
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] [$1] $2" >> "$LOG_FILE" 2>/dev/null
 }
 
-cfg() {
-    local k="$1" d="$2" v
-    # 全部用纯 shell：cfg_line_val 逐行读 + digits_of 提数字
-    v=$(cfgval "$(cfg_line_val "$CONF" "$k")")
-    [ -n "$v" ] && echo "$v" || echo "$d"
-}
-
-set_cfg() {
-    write_cfg "$1" "$2"
-}
-
-# 游戏配置文件可能出现在多个路径，全部返回
-find_game_ini() {
-    local pkg="$1"
-    local base="/sdcard/Android/data/$pkg/files"
-    [ -d "$base" ] || return 0
-    find "$base" -name "UserCustom.ini" -o -name "UserSettings.ini" 2>/dev/null
-}
-
-# ini 可能是 UTF-16LE，统一转成 UTF-8 处理再写回
-ini_to_utf8() {
-    local f="$1"
-    if head -c 2 "$f" 2>/dev/null | od -An -tx1 | grep -qi "ff fe"; then
-        iconv -f UTF-16LE -t UTF-8 "$f" 2>/dev/null
-    else
-        cat "$f" 2>/dev/null
-    fi
-}
-
-utf8_to_ini() {
-    local f="$1" src="$2"
-    if head -c 2 "$f" 2>/dev/null | od -An -tx1 | grep -qi "ff fe"; then
-        iconv -f UTF-8 -t UTF-16LE "$src" > "$f" 2>/dev/null
-    else
-        cat "$src" > "$f" 2>/dev/null
-    fi
-}
-
-# 把帧率上限写成 120（保留其余内容），返回改写后的文本到临时文件
-patch_ini() {
-    local in="$1" out="$2"
-    local tmp
-    tmp=$(mktemp 2>/dev/null || echo "/data/local/tmp/fps_ini_$$.txt")
-    ini_to_utf8 "$in" > "$tmp" 2>/dev/null
-    cp -f "$tmp" "$out" 2>/dev/null
-    local keys="r.PUBGDeviceFPSLow r.PUBGDeviceFPSMid r.PUBGDeviceFPSHigh r.PUBGDeviceFPSHDR r.PUBGDeviceFPSUltralHigh r.PUBGDeviceFPSDef"
-    local k
-    for k in $keys; do
-        if grep -q "+CVars=${k}=" "$out" 2>/dev/null; then
-            sed -i "s|+CVars=${k}=[0-9.]*|+CVars=${k}=120|g" "$out" 2>/dev/null
-        fi
-    done
-    # 没有高帧键时追加
-    if ! grep -q "r.PUBGDeviceFPSUltralHigh" "$out" 2>/dev/null; then
-        printf '\n[DeviceProfile]\n+CVars=r.PUBGDeviceFPSUltralHigh=120\n+CVars=r.PUBGDeviceFPSHigh=120\n' >> "$out" 2>/dev/null
-    fi
-    rm -f "$tmp" 2>/dev/null
-}
-
-apply_system_refresh() {
-    # 强制 120Hz：写系统刷新率上下限，并关闭智能切换
-    settings put system peak_refresh_rate 120.0 2>/dev/null
-    settings put system min_refresh_rate 120.0 2>/dev/null
-    settings put secure miui_refresh_rate 120 2>/dev/null
-    # 部分澎湃版本用这两个键控制“智能切换”
-    settings put system speed_mode_status 0 2>/dev/null
-    logf "INFO" "系统刷新率已锁定 120Hz"
-}
-
-apply_game_ini() {
-    local n=0
-    local f
-    for f in $(find_game_ini "$PKG_MAIN"); do
-        mkdir -p "$BACKUP_DIR" 2>/dev/null
-        local bkp="$BACKUP_DIR/$(echo "$f" | tr '/' '_').bak"
-        [ -f "$bkp" ] || cp -f "$f" "$bkp" 2>/dev/null
-        local out="${f}.nexus_tmp"
-        patch_ini "$f" "$out" 2>/dev/null
-        utf8_to_ini "$f" "$out" 2>/dev/null
-        rm -f "$out" 2>/dev/null
-        n=$((n + 1))
-    done
-    [ "$n" -gt 0 ] && logf "OK" "已改写游戏帧率配置 $n 个文件" || logf "INFO" "未找到游戏配置文件（游戏未安装或未首次启动）"
-    echo "$n"
-}
-
-# ── resetprop 探测 ──────────────────────────────────────────
-# KernelSU / APatch 默认不带 resetprop；Magisk 放在 /data/adb/magisk/。
-# 找不到也不影响核心功能 —— 重启后的 system.prop 才是真正生效路径。
-find_resetprop() {
-    local c
-    for c in /data/adb/magisk/resetprop /data/adb/ksu/bin/resetprop /data/adb/ap/bin/resetprop; do
-        [ -x "$c" ] && { echo "$c"; return 0; }
-    done
-    for c in /data/adb/modules/*/system/bin/resetprop; do
-        [ -x "$c" ] && { echo "$c"; return 0; }
-    done
-    c=$(command -v resetprop 2>/dev/null)
-    [ -n "$c" ] && { echo "$c"; return 0; }
-    command -v magisk >/dev/null 2>&1 && { echo "magisk"; return 0; }
+# ── 模板库 ──────────────────────────────────────────────────
+tpl_file() {
+    local id="$1"
+    [ -n "$id" ] || return 1
+    case "$id" in *[!A-Za-z0-9_-]*) return 1 ;; esac
+    [ -f "$USER_TPL_DIR/$id.conf" ] && { echo "$USER_TPL_DIR/$id.conf"; return 0; }
+    [ -f "$TPL_DIR/$id.conf" ] && { echo "$TPL_DIR/$id.conf"; return 0; }
     return 1
 }
 
-setprop_via() {
-    local rp="$1" p="$2" v="$3"
-    if [ "$rp" = "magisk" ]; then
-        magisk --resetprop "$p" "$v" >/dev/null 2>&1
-    else
-        "$rp" "$p" "$v" >/dev/null 2>&1
-    fi
+tpl_field() { cfg_line_val "$1" "$2"; }
+
+tpl_default() { echo "k90ultra"; }
+
+tpl_ids() {
+    local f id seen=""
+    for f in "$USER_TPL_DIR"/*.conf "$TPL_DIR"/*.conf; do
+        [ -f "$f" ] || continue
+        # id 一律以文件名为准，保证 tpl_file <id> 能反查到同一文件
+        id="${f##*/}"
+        id="${id%.conf}"
+        case "$id" in *[!A-Za-z0-9_-]*) continue ;; esac
+        case " $seen " in *" $id "*) continue ;; esac
+        seen="$seen $id"
+        echo "$id"
+    done
 }
 
-# 把 spoof.prop 逐条写进当前属性区。
-# 只让 getprop 立即变化，对「已在运行」的 App 无效（Build 字段已缓存），
-# 真正对游戏生效必须等重启后 zygote 重新读取 system.prop。
-spoof_apply_live() {
-    local rp p v ln n=0
-    [ -f "$SPOOF_PROP_SRC" ] || return 1
-    rp=$(find_resetprop) || return 1
-    while IFS= read -r ln || [ -n "$ln" ]; do
-        case "$ln" in
-            ''|'#'*) continue ;;
-            ro.*=*)
-                p="${ln%%=*}"; v="${ln#*=}"
-                [ -n "$v" ] || continue
-                setprop_via "$rp" "$p" "$v"
-                n=$((n + 1))
-                ;;
+# UI 用：id|label|group|risk|model|device|brand|full_default|note
+tpl_list() {
+    local id f
+    for id in $(tpl_ids); do
+        f=$(tpl_file "$id") || continue
+        printf '%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
+            "$id" \
+            "$(tpl_field "$f" label)" \
+            "$(tpl_field "$f" group)" \
+            "$(tpl_field "$f" risk)" \
+            "$(tpl_field "$f" model)" \
+            "$(tpl_field "$f" device)" \
+            "$(tpl_field "$f" brand)" \
+            "$(tpl_field "$f" full_default)" \
+            "$(tpl_field "$f" note)"
+    done
+}
+
+# ── 自定义模板 ─────────────────────────────────────────────
+# 字段由 WebUI 以 base64 传入：机型名常带空格（"REDMAGIC 10 Pro"），
+# 直接拼进 sh -c 会被拆成多个参数，base64 能彻底避开引号与空格问题。
+b64dec() { printf '%s' "$1" | base64 -d 2>/dev/null | tr -d '\r\n'; }
+
+tpl_save() {
+    local id="" label="" model="" device="" brand="" mf="" mk="" risk="high" full="0" kv
+    for kv in "$@"; do
+        case "$kv" in
+            id=*)           id="${kv#id=}" ;;
+            label=*)        label=$(b64dec "${kv#label=}") ;;
+            model=*)        model=$(b64dec "${kv#model=}") ;;
+            device=*)       device=$(b64dec "${kv#device=}") ;;
+            brand=*)        brand=$(b64dec "${kv#brand=}") ;;
+            manufacturer=*) mf=$(b64dec "${kv#manufacturer=}") ;;
+            marketname=*)   mk=$(b64dec "${kv#marketname=}") ;;
+            risk=*)         risk="${kv#risk=}" ;;
+            full=*)         full="${kv#full=}" ;;
         esac
-    done < "$SPOOF_PROP_SRC"
-    [ "$n" -gt 0 ]
+    done
+
+    case "$id" in ''|*[!A-Za-z0-9_-]*) echo "ERR:bad-id"; return 1 ;; esac
+    [ ${#id} -le 32 ] || { echo "ERR:bad-id"; return 1; }
+    [ -n "$model" ] || { echo "ERR:model-required"; return 1; }
+    [ -n "$label" ] || label="$model"
+    case "$risk" in low|high) ;; *) risk="high" ;; esac
+    case "$full" in 0|1) ;; *) full=0 ;; esac
+
+    mkdir -p "$USER_TPL_DIR" 2>/dev/null || { echo "ERR:mkdir"; return 1; }
+    {
+        echo "# 用户自定义模板（WebUI 创建）"
+        echo "id=$id"
+        echo "label=$label"
+        echo "group=custom"
+        echo "risk=$risk"
+        echo "full_default=$full"
+        echo "brand=$brand"
+        echo "manufacturer=$mf"
+        echo "model=$model"
+        echo "device=$device"
+        echo "product=$device"
+        echo "marketname=$mk"
+        echo "note=自定义"
+    } > "$USER_TPL_DIR/$id.conf" 2>/dev/null || { echo "ERR:write"; return 1; }
+
+    logf "INFO" "自定义模板已保存: $id"
+    echo "OK:tpl-saved:$id"
 }
 
+tpl_del() {
+    local id="$1"
+    case "$id" in ''|*[!A-Za-z0-9_-]*) echo "ERR:bad-id"; return 1 ;; esac
+    [ -f "$USER_TPL_DIR/$id.conf" ] || { echo "ERR:not-custom"; return 1; }
+    rm -f "$USER_TPL_DIR/$id.conf" 2>/dev/null || { echo "ERR:remove"; return 1; }
+    if [ "$(cfg_get spoof_template)" = "$id" ]; then
+        cfg_set spoof_template "$(tpl_default)" >/dev/null 2>&1
+    fi
+    logf "INFO" "自定义模板已删除: $id"
+    echo "OK:tpl-deleted:$id"
+}
+
+# 目标属性当前是否已存在
+prop_exists() { [ -n "$(getprop "$1" 2>/dev/null)" ]; }
+
+# 由模板生成属性行。只覆盖设备上真实存在的键，避免新增属性被属性服务拒绝。
+spoof_gen() {
+    local id="$1" full="$2" f m d n b mf mk ch soc fp part
+    f=$(tpl_file "$id") || return 1
+    m=$(tpl_field "$f" model)
+    [ -n "$m" ] || return 1
+    d=$(tpl_field "$f" device)
+    n=$(tpl_field "$f" product)
+    b=$(tpl_field "$f" brand)
+    mf=$(tpl_field "$f" manufacturer)
+    mk=$(tpl_field "$f" marketname)
+    ch=$(tpl_field "$f" characteristics)
+    soc=$(tpl_field "$f" soc)
+    fp=$(tpl_field "$f" fingerprint)
+    [ -n "$n" ] || n="$d"
+    [ -n "$n" ] || n="$m"
+
+    echo "ro.product.model=$m"
+    [ -n "$d" ] && echo "ro.product.device=$d"
+    [ -n "$n" ] && echo "ro.product.name=$n"
+    [ -n "$d" ] && echo "ro.build.product=$d"
+    [ -n "$mk" ] && echo "ro.product.marketname=$mk"
+    if [ "$full" = 1 ]; then
+        [ -n "$b" ] && echo "ro.product.brand=$b"
+        [ -n "$mf" ] && echo "ro.product.manufacturer=$mf"
+    fi
+
+    # 分区属性族：游戏会交叉校验 model 与 device，能覆盖就一起覆盖
+    for part in system system_ext product vendor odm bootimage; do
+        prop_exists "ro.product.$part.model" && echo "ro.product.$part.model=$m"
+        if [ -n "$d" ] && prop_exists "ro.product.$part.device"; then
+            echo "ro.product.$part.device=$d"
+        fi
+        if [ -n "$n" ] && prop_exists "ro.product.$part.name"; then
+            echo "ro.product.$part.name=$n"
+        fi
+        if [ "$full" = 1 ] && [ -n "$b" ] && prop_exists "ro.product.$part.brand"; then
+            echo "ro.product.$part.brand=$b"
+        fi
+        if [ "$full" = 1 ] && [ -n "$mf" ] && prop_exists "ro.product.$part.manufacturer"; then
+            echo "ro.product.$part.manufacturer=$mf"
+        fi
+    done
+
+    if [ "$full" = 1 ]; then
+        [ -n "$fp" ] && echo "ro.build.fingerprint=$fp"
+        [ -n "$ch" ] && echo "ro.build.characteristics=$ch"
+        [ -n "$soc" ] && echo "ro.soc.model=$soc"
+    fi
+    return 0
+}
+
+# ── 属性落盘 / 快照 ────────────────────────────────────────
 # system.prop 与 dex2oat 调优共用（Magisk 只认模块根目录这一个文件名），
 # 用标记段隔离：写入/移除时只动自己的段，另一段原样保留。
 spoof_write_prop() {
@@ -297,7 +320,7 @@ spoof_drop_prop() {
         esac
         [ "$inside" = 0 ] && printf '%s\n' "$ln" >> "$tmp" 2>/dev/null
     done < "$SPOOF_PROP_DST"
-    # 摘掉后是否还有有效属性（dex2oat 段）？没有就删文件，避免 dex2oat 误判
+    # 摘掉后是否还有有效属性（dex2oat 段）？没有就删文件
     while IFS= read -r ln || [ -n "$ln" ]; do
         case "$ln" in
             ''|'#'*) continue ;;
@@ -312,48 +335,288 @@ spoof_drop_prop() {
     return 0
 }
 
+spoof_prop_present() {
+    local ln
+    [ -f "$SPOOF_PROP_DST" ] || return 1
+    while IFS= read -r ln || [ -n "$ln" ]; do
+        case "$ln" in "# >>> spoof >>>") return 0 ;; esac
+    done < "$SPOOF_PROP_DST"
+    return 1
+}
+
+# 首次开启时记录将被覆盖属性的真机值（只记一次，切模板不覆盖）
+save_orig_props() {
+    local gen="$1" ln p v
+    [ -f "$ORIG_PROPS" ] && return 0
+    mkdir -p "${ORIG_PROPS%/*}" 2>/dev/null
+    : > "$ORIG_PROPS" 2>/dev/null || return 1
+    while IFS= read -r ln || [ -n "$ln" ]; do
+        case "$ln" in
+            *=*) p="${ln%%=*}" ;;
+            *) continue ;;
+        esac
+        [ -n "$p" ] || continue
+        v=$(getprop "$p" 2>/dev/null)
+        [ -n "$v" ] && printf '%s=%s\n' "$p" "$v" >> "$ORIG_PROPS"
+    done < "$gen"
+    return 0
+}
+
+# ── per-app 伪装（Zygisk 伴生模块） ────────────────────────
+# 伴生模块读 $APP_CONF，在 preAppSpecialize（root）加载，
+# 只对 pkg= 白名单里的进程 hook 属性读取与 Build 字段，其它应用无感。
+spoof_mode() {
+    local m
+    m=$(cfg_get spoof_mode)
+    [ "$m" = "app" ] && echo app || echo global
+}
+
+zygisk_ready() {
+    [ -f "$MODDIR/zygisk/arm64-v8a.so" ] || return 1
+    return 0
+}
+
+# Zygisk 本体是否启用：官方 Magisk 查 settings，Zygisk Next 看模块目录
+zygisk_on() {
+    local v
+    if command -v magisk >/dev/null 2>&1; then
+        v=$(magisk --sqlite "SELECT value FROM settings WHERE key='zygisk'" 2>/dev/null)
+        case "$v" in *1*) return 0 ;; esac
+    fi
+    if [ -d /data/adb/modules/zygisksu ] && [ ! -f /data/adb/modules/zygisksu/disable ]; then
+        return 0
+    fi
+    return 1
+}
+
+spoof_pkgs() {
+    local v out=""
+    v=$(cfg_get spoof_pkgs)
+    [ -n "$v" ] || v="$DEF_PKGS"
+    while [ -n "$v" ]; do
+        case "$v" in
+            *,*) out="$out ${v%%,*}"; v="${v#*,}" ;;
+            *)   out="$out $v"; v="" ;;
+        esac
+    done
+    echo "$out"
+}
+
+# 由当前模板生成 per-app 配置。属性行加 prop= 前缀，值里允许空格。
+spoof_app_sync() {
+    local id="$1" full="$2" ln
+    mkdir -p "$CONF_DIR" 2>/dev/null
+    : > "$APP_CONF.tmp" 2>/dev/null || return 1
+    {
+        echo "# 由 fps_unlock.sh 生成，请勿手工编辑"
+        echo "enabled=1"
+        for ln in $(spoof_pkgs); do
+            [ -n "$ln" ] && echo "pkg=$ln"
+        done
+        spoof_gen "$id" "$full" | while IFS= read -r ln; do
+            case "$ln" in
+                ''|'#'*) continue ;;
+                *=*) echo "prop=$ln" ;;
+            esac
+        done
+    } >> "$APP_CONF.tmp" 2>/dev/null
+    mv -f "$APP_CONF.tmp" "$APP_CONF" 2>/dev/null
+}
+
+spoof_app_disable() {
+    [ -f "$APP_CONF" ] || return 0
+    printf '# 已关闭\nenabled=0\n' > "$APP_CONF.tmp" 2>/dev/null &&
+        mv -f "$APP_CONF.tmp" "$APP_CONF" 2>/dev/null
+    return 0
+}
+
+# ── resetprop 探测 ──────────────────────────────────────────
+find_resetprop() {
+    local c
+    for c in /data/adb/magisk/resetprop /data/adb/ksu/bin/resetprop /data/adb/ap/bin/resetprop; do
+        [ -x "$c" ] && { echo "$c"; return 0; }
+    done
+    for c in /data/adb/modules/*/system/bin/resetprop; do
+        [ -x "$c" ] && { echo "$c"; return 0; }
+    done
+    c=$(command -v resetprop 2>/dev/null)
+    [ -n "$c" ] && { echo "$c"; return 0; }
+    command -v magisk >/dev/null 2>&1 && { echo "magisk"; return 0; }
+    return 1
+}
+
+setprop_via() {
+    local rp="$1" p="$2" v="$3"
+    if [ "$rp" = "magisk" ]; then
+        magisk --resetprop "$p" "$v" >/dev/null 2>&1
+    else
+        "$rp" "$p" "$v" >/dev/null 2>&1
+    fi
+}
+
+# 运行期同步（getprop 立即变化，对已启动的游戏无效）
+spoof_apply_live() {
+    local rp p v ln n=0
+    [ -f "$SPOOF_PROP_SRC" ] || return 1
+    rp=$(find_resetprop) || return 1
+    while IFS= read -r ln || [ -n "$ln" ]; do
+        case "$ln" in
+            ''|'#'*) continue ;;
+            ro.*=*)
+                p="${ln%%=*}"; v="${ln#*=}"
+                [ -n "$v" ] || continue
+                setprop_via "$rp" "$p" "$v"
+                n=$((n + 1))
+                ;;
+        esac
+    done < "$SPOOF_PROP_SRC"
+    [ "$n" -gt 0 ]
+}
+
+# 把运行期 resetprop 改过的属性写回真机值（切到 per-app 时用）
+spoof_live_restore() {
+    local rp ln p v
+    rp=$(find_resetprop) || return 0
+    [ -f "$ORIG_PROPS" ] || return 0
+    while IFS= read -r ln || [ -n "$ln" ]; do
+        case "$ln" in
+            *=*) p="${ln%%=*}"; v="${ln#*=}" ;;
+            *) continue ;;
+        esac
+        [ -n "$p" ] && [ -n "$v" ] && setprop_via "$rp" "$p" "$v"
+    done < "$ORIG_PROPS"
+    return 0
+}
+
+# ── 伪装开关 ────────────────────────────────────────────────
 spoof_on() {
-    save_orig_props
-    # 1) 落 system.prop —— 框架在 post-fs-data（zygote 之前）应用，
-    #    这是唯一能让 Build.MODEL 对游戏生效的路径
-    spoof_write_prop
-    # 2) 有 resetprop 就顺带改运行期属性（getprop 立刻变，供状态回读）
-    spoof_apply_live
+    local id="$1" full="$2" tmp same=0 mode
+    [ -n "$id" ] || id=$(cfg_get spoof_template)
+    [ -n "$id" ] || id=$(tpl_default)
+    tpl_file "$id" >/dev/null || { echo "ERR:template:$id"; return 1; }
+
+    case "$full" in
+        0|1) ;;
+        *) full=$(cfg_get spoof_full) ;;
+    esac
+    case "$full" in 0|1) ;; *) full=0 ;; esac
+
+    mode=$(spoof_mode)
+    tmp="${SPOOF_PROP_SRC}.new"
+    spoof_gen "$id" "$full" > "$tmp" 2>/dev/null || { rm -f "$tmp"; echo "ERR:gen"; return 1; }
+    [ -s "$tmp" ] || { rm -f "$tmp"; echo "ERR:empty"; return 1; }
+    # 内容与已落盘一致且段仍在：说明只是开机自愈重复调用，不刷新 boot_id，
+    # 否则 UI 会把"已生效"误判成"等待重启"。
+    if [ -f "$SPOOF_PROP_SRC" ] && cmp -s "$tmp" "$SPOOF_PROP_SRC" && spoof_prop_present; then
+        same=1
+    fi
+    save_orig_props "$tmp"
+    mv -f "$tmp" "$SPOOF_PROP_SRC" 2>/dev/null || { rm -f "$tmp"; echo "ERR:write"; return 1; }
+
+    if [ "$mode" = "app" ]; then
+        # 仅游戏进程：撤回全局属性段与运行期改动，交给 Zygisk 在进程内改
+        spoof_drop_prop
+        spoof_live_restore
+        spoof_app_sync "$id" "$full"
+    else
+        spoof_write_prop || { echo "ERR:systemprop"; return 1; }
+        spoof_apply_live
+        spoof_app_disable
+    fi
+
+    cfg_set fps_spoof 1 >/dev/null 2>&1
+    cfg_set spoof_template "$id" >/dev/null 2>&1
+    cfg_set spoof_full "$full" >/dev/null 2>&1
+    mkdir -p "${STATE_SPOOF%/*}" 2>/dev/null
+    # 记录本次开机的 boot_id：同 id 说明还没重启，属性只写进了下次开机
+    [ "$same" = 1 ] || cat /proc/sys/kernel/random/boot_id > "$STATE_BOOT" 2>/dev/null
     touch "$STATE_SPOOF" 2>/dev/null
-    logf "INFO" "机型伪装已写入: $SPOOF_MARKET ($SPOOF_MODEL)，重启后对游戏生效"
+    logf "INFO" "机型伪装已开启: $id (full=$full mode=$mode)"
+    echo "OK:spoof-on:$id:$full:$mode"
 }
 
 spoof_off() {
-    # 移除 spoof 段：下次开机不再应用，zygote 读回真机型号
     spoof_drop_prop
-    # 还原运行期属性（有 resetprop 时）
-    local rp p v ln
-    rp=$(find_resetprop)
-    if [ -n "$rp" ] && [ -f "$ORIG_PROPS" ]; then
-        while IFS= read -r ln || [ -n "$ln" ]; do
-            case "$ln" in
-                ro.*=*)
-                    p="${ln%%=*}"; v="${ln#*=}"
-                    [ -n "$v" ] || continue
-                    setprop_via "$rp" "$p" "$v"
-                    ;;
-            esac
-        done < "$ORIG_PROPS"
-    fi
-    rm -f "$STATE_SPOOF" 2>/dev/null
-    logf "INFO" "机型伪装已关闭（system.prop 已移除）"
+    spoof_app_disable
+    spoof_live_restore
+    cfg_set fps_spoof 0 >/dev/null 2>&1
+    rm -f "$STATE_SPOOF" "$STATE_BOOT" 2>/dev/null
+    logf "INFO" "机型伪装已关闭"
+    echo "OK:spoof-off"
 }
 
-# 记录真实属性值，供关闭时还原（只记录一次）
-save_orig_props() {
-    [ -f "$ORIG_PROPS" ] && return 0
-    {
-        local p v
-        for p in $SPOOF_KEYS; do
-            v=$(getprop "$p" 2>/dev/null)
-            [ -n "$v" ] && echo "$p=$v"
-        done
-    } > "$ORIG_PROPS" 2>/dev/null
+# ── 帧率三层 ────────────────────────────────────────────────
+PKG_MAIN="com.tencent.tmgp.pubgmhd"
+PKG_QQ="com.tencent.tmgp.sgame"
+BACKUP_DIR="$MODDIR/scripts/game/.backup"
+
+find_game_ini() {
+    local pkg="$1"
+    local base="/sdcard/Android/data/$pkg/files"
+    [ -d "$base" ] || return 0
+    find "$base" -name "UserCustom.ini" -o -name "UserSettings.ini" 2>/dev/null
+}
+
+ini_to_utf8() {
+    local f="$1"
+    if head -c 2 "$f" 2>/dev/null | od -An -tx1 | grep -qi "ff fe"; then
+        iconv -f UTF-16LE -t UTF-8 "$f" 2>/dev/null
+    else
+        cat "$f" 2>/dev/null
+    fi
+}
+
+utf8_to_ini() {
+    local f="$1" src="$2"
+    if head -c 2 "$f" 2>/dev/null | od -An -tx1 | grep -qi "ff fe"; then
+        iconv -f UTF-8 -t UTF-16LE "$src" > "$f" 2>/dev/null
+    else
+        cat "$src" > "$f" 2>/dev/null
+    fi
+}
+
+patch_ini() {
+    local in="$1" out="$2"
+    local tmp
+    tmp=$(mktemp 2>/dev/null || echo "/data/local/tmp/fps_ini_$$.txt")
+    ini_to_utf8 "$in" > "$tmp" 2>/dev/null
+    cp -f "$tmp" "$out" 2>/dev/null
+    local keys="r.PUBGDeviceFPSLow r.PUBGDeviceFPSMid r.PUBGDeviceFPSHigh r.PUBGDeviceFPSHDR r.PUBGDeviceFPSUltralHigh r.PUBGDeviceFPSDef"
+    local k
+    for k in $keys; do
+        if grep -q "+CVars=${k}=" "$out" 2>/dev/null; then
+            sed -i "s|+CVars=${k}=[0-9.]*|+CVars=${k}=120|g" "$out" 2>/dev/null
+        fi
+    done
+    if ! grep -q "r.PUBGDeviceFPSUltralHigh" "$out" 2>/dev/null; then
+        printf '\n[DeviceProfile]\n+CVars=r.PUBGDeviceFPSUltralHigh=120\n+CVars=r.PUBGDeviceFPSHigh=120\n' >> "$out" 2>/dev/null
+    fi
+    rm -f "$tmp" 2>/dev/null
+}
+
+apply_system_refresh() {
+    settings put system peak_refresh_rate 120.0 2>/dev/null
+    settings put system min_refresh_rate 120.0 2>/dev/null
+    settings put secure miui_refresh_rate 120 2>/dev/null
+    settings put system speed_mode_status 0 2>/dev/null
+    logf "INFO" "系统刷新率已锁定 120Hz"
+}
+
+apply_game_ini() {
+    local n=0
+    local f
+    for f in $(find_game_ini "$PKG_MAIN"); do
+        mkdir -p "$BACKUP_DIR" 2>/dev/null
+        local bkp="$BACKUP_DIR/$(echo "$f" | tr '/' '_').bak"
+        [ -f "$bkp" ] || cp -f "$f" "$bkp" 2>/dev/null
+        local out="${f}.nexus_tmp"
+        patch_ini "$f" "$out" 2>/dev/null
+        utf8_to_ini "$f" "$out" 2>/dev/null
+        rm -f "$out" 2>/dev/null
+        n=$((n + 1))
+    done
+    [ "$n" -gt 0 ] && logf "OK" "已改写游戏帧率配置 $n 个文件" || logf "INFO" "未找到游戏配置文件（游戏未安装或未首次启动）"
+    echo "$n"
 }
 
 game_running() {
@@ -361,7 +624,6 @@ game_running() {
 }
 
 do_apply() {
-    save_orig_props
     apply_system_refresh
     apply_game_ini >/dev/null 2>&1
     setprop debug.game.video.support true 2>/dev/null
@@ -371,74 +633,171 @@ do_apply() {
 }
 
 do_restore() {
-    spoof_off
+    spoof_off >/dev/null 2>&1
+    # 刷新率交还给系统自适应；上限保留 120，避免高刷屏被锁 60
     settings put system min_refresh_rate 60.0 2>/dev/null
     settings put system peak_refresh_rate 120.0 2>/dev/null
-    rm -f "$ORIG_PROPS" 2>/dev/null
     logf "INFO" "帧率解锁已还原"
     echo "OK:restored"
 }
 
 do_status() {
-    local enabled=$(cfg fps_unlock 1)
-    local spoof=$(cfg fps_spoof 0)
-    local ini_n=0 f
+    local enabled spoof tpl f full tmodel tdev tbrand tlabel risk model brand fp refresh ini_n prop_on active
+    local cur_boot saved_boot need_reboot=0
+    enabled=$(cfg_get fps_unlock); [ -n "$enabled" ] || enabled=1
+    spoof=$(cfg_get fps_spoof);   [ -n "$spoof" ]   || spoof=0
+    tpl=$(cfg_get spoof_template); [ -n "$tpl" ]    || tpl=$(tpl_default)
+    full=$(cfg_get spoof_full);   [ -n "$full" ]    || full=0
+    f=$(tpl_file "$tpl" 2>/dev/null)
+    tmodel=""; tdev=""; tbrand=""; tlabel=""; risk=""
+    if [ -n "$f" ]; then
+        tmodel=$(tpl_field "$f" model)
+        tdev=$(tpl_field "$f" device)
+        tbrand=$(tpl_field "$f" brand)
+        tlabel=$(tpl_field "$f" label)
+        risk=$(tpl_field "$f" risk)
+    fi
+    model=$(getprop ro.product.model 2>/dev/null)
+    brand=$(getprop ro.product.brand 2>/dev/null)
+    fp=$(getprop ro.build.fingerprint 2>/dev/null)
+    refresh=$(settings get system peak_refresh_rate 2>/dev/null)
+    prop_on=0; spoof_prop_present && prop_on=1
+    active=0
+    if [ -n "$tmodel" ] && [ "$model" = "$tmodel" ]; then active=1; fi
+    if [ "$(spoof_mode)" = "app" ]; then
+        # per-app 不动全局属性，"生效"看伴生配置是否开着
+        active=0
+        [ "$(cfg_line_val "$APP_CONF" enabled)" = "1" ] && active=1
+    fi
+    cur_boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+    saved_boot=$(cat "$STATE_BOOT" 2>/dev/null)
+    if [ "$(spoof_mode)" != "app" ] && [ -n "$cur_boot" ] && [ "$cur_boot" = "$saved_boot" ]; then
+        need_reboot=1
+    fi
+
+    ini_n=0
     for f in $(find_game_ini "$PKG_MAIN"); do ini_n=$((ini_n + 1)); done
-    local cur_model=$(getprop ro.product.model 2>/dev/null)
-    local refresh=$(settings get system peak_refresh_rate 2>/dev/null)
-    # 三个独立事实：配置是否开 / system.prop 是否就位 / 属性当前是否已是伪装值
-    local prop_on=0; [ -f "$SPOOF_PROP_DST" ] && prop_on=1
-    local active=0; [ "$cur_model" = "$SPOOF_MODEL" ] && active=1
+
     echo "ENABLED:${enabled}"
     echo "SPOOF_CFG:${spoof}"
     echo "SPOOF_PROP:${prop_on}"
     echo "SPOOF_ACTIVE:${active}"
     echo "SPOOF_ON:${prop_on}"
-    echo "SPOOF_MODEL:${SPOOF_MARKET} (${SPOOF_MODEL})"
-    echo "MODEL:${cur_model}"
+    echo "SPOOF_TPL:${tpl}"
+    echo "SPOOF_TPL_LABEL:${tlabel}"
+    echo "SPOOF_FULL:${full}"
+    echo "SPOOF_NEED_REBOOT:${need_reboot}"
+    echo "SPOOF_MODE:$(spoof_mode)"
+    echo "ZYGISK_READY:$(zygisk_ready && echo 1 || echo 0)"
+    echo "ZYGISK_ON:$(zygisk_on && echo 1 || echo 0)"
+    echo "APP_CONF:$([ -f "$APP_CONF" ] && echo 1 || echo 0)"
+    echo "APP_PKGS:$(cfg_get spoof_pkgs)"
+    echo "SPOOF_RISK:${risk}"
+    echo "SPOOF_TARGET_MODEL:${tmodel}"
+    echo "SPOOF_TARGET_DEVICE:${tdev}"
+    echo "SPOOF_TARGET_BRAND:${tbrand}"
+    echo "SPOOF_MODEL:${tlabel} (${tmodel})"
+    echo "MODEL:${model:-未知}"
+    echo "BRAND:${brand:-未知}"
+    echo "FINGERPRINT:${fp:-未知}"
     echo "REFRESH:${refresh}"
     echo "INI_COUNT:${ini_n}"
     echo "GAME_RUNNING:$(game_running)"
     echo "RESETPROP:$([ -n "$(find_resetprop)" ] && echo 1 || echo 0)"
+    echo "ORIG_SNAPSHOT:$([ -s "$ORIG_PROPS" ] && echo 1 || echo 0)"
+    echo "TEMPLATE_COUNT:$(tpl_ids | wc -l | tr -d ' ')"
 }
 
 do_watch() {
-    # 常驻守护。system.prop 是持久化的，正常情况下无需干预；
-    # 这里只兜「system.prop 被手工删掉」和「运行期属性被系统重置」两种情况。
+    # 常驻守护：system.prop 是持久化的，这里只兜「段被手工删掉」和
+    # 「配置开着但属性没写入」两种情况，避免重启后静默失效。
+    local spoof tpl full
     while true; do
-        local spoof
-        spoof=$(cfg fps_spoof 0)
-        if [ "$spoof" = "1" ]; then
-            [ -f "$SPOOF_PROP_DST" ] || { save_orig_props; spoof_on; }
-        elif [ -f "$SPOOF_PROP_DST" ]; then
-            spoof_off
+        spoof=$(cfg_get fps_spoof)
+        if [ "$spoof" = "1" ] && ! spoof_prop_present; then
+            tpl=$(cfg_get spoof_template); [ -n "$tpl" ] || tpl=$(tpl_default)
+            full=$(cfg_get spoof_full);   [ -n "$full" ] || full=0
+            spoof_on "$tpl" "$full" >/dev/null 2>&1
         fi
-        sleep 10
+        sleep 15
     done
 }
 
 case "${1:-}" in
-    status)    do_status ;;
-    apply)     do_apply ;;
-    restore)   do_restore ;;
-    watch)     do_watch ;;
-    spoof-on)  save_orig_props; spoof_on ;;
-    spoof-off) spoof_off ;;
-    confpath)  echo "$CONF" ;;
-    diag)      do_diag ;;
+    status)      do_status ;;
+    apply)       do_apply ;;
+    restore)     do_restore ;;
+    watch)       do_watch ;;
+    templates)   tpl_list ;;
+    mode)
+        case "${2:-}" in
+            app|global)
+                if cfg_set spoof_mode "$2"; then
+                    # 切模式后按当前开关重放一次，避免"配置说 app、实际还留着全局段"
+                    if [ "$(cfg_get fps_spoof)" = "1" ]; then
+                        spoof_on "$(cfg_get spoof_template)" "$(cfg_get spoof_full)" >/dev/null 2>&1
+                    fi
+                    echo "OK:mode-$2"
+                else
+                    echo "ERR:write-failed"
+                fi ;;
+            *) echo "ERR:usage mode app|global"; exit 1 ;;
+        esac ;;
+    pkgs)
+        _act="${2:-list}"
+        _pkg="${3:-}"
+        _cur=$(cfg_get spoof_pkgs); [ -n "$_cur" ] || _cur="$DEF_PKGS"
+        case "$_act" in
+            list)
+                for _p in $(spoof_pkgs); do echo "$_p"; done ;;
+            add)
+                case ",$_cur," in
+                    *",$_pkg,"*) echo "OK:exists" ;;
+                    *)
+                        if cfg_set spoof_pkgs "$_cur,$_pkg"; then
+                            [ "$(cfg_get fps_spoof)" = "1" ] && [ "$(spoof_mode)" = "app" ] &&
+                                spoof_on "$(cfg_get spoof_template)" "$(cfg_get spoof_full)" >/dev/null 2>&1
+                            echo "OK:added"
+                        else
+                            echo "ERR:write-failed"
+                        fi ;;
+                esac ;;
+            del)
+                _new=""
+                for _p in $(spoof_pkgs); do
+                    [ "$_p" = "$_pkg" ] || _new="$_new,$_p"
+                done
+                _new="${_new#,}"
+                if cfg_set spoof_pkgs "$_new"; then
+                    [ "$(cfg_get fps_spoof)" = "1" ] && [ "$(spoof_mode)" = "app" ] &&
+                        spoof_on "$(cfg_get spoof_template)" "$(cfg_get spoof_full)" >/dev/null 2>&1
+                    echo "OK:removed"
+                else
+                    echo "ERR:write-failed"
+                fi ;;
+            *) echo "ERR:usage pkgs list|add|del" ; exit 1 ;;
+        esac ;;
+    spoof)
+        case "${2:-}" in
+            on)  spoof_on "$3" "$4" ;;
+            off) spoof_off ;;
+            *)   echo "ERR:usage spoof on <id> [full] | spoof off"; exit 1 ;;
+        esac ;;
+    spoof-on)    spoof_on "$2" "$3" ;;
+    spoof-off)   spoof_off ;;
+    tpl-save)    shift; tpl_save "$@" ;;
+    tpl-del)     tpl_del "${2:-}" ;;
+    confpath)    echo "$CONF" ;;
     set)
-        # set <key> <0|1>：写配置并回读校验，成功输出 OK，失败输出 ERR
-        if write_cfg "${2:-}" "${3:-}"; then
+        if cfg_set "${2:-}" "${3:-}"; then
             echo "OK:set-$2"
         else
-            # 失败时附带诊断，便于定位是路径不可写还是其他原因
-            echo "ERR:write-failed:$2 EXT=$([ -f "$EXT_CONF" ] && echo 1 || echo 0)/$([ -w "$EXT_CONF" ] && echo 1 || echo 0) TPL=$([ -f "$TPL_CONF" ] && echo 1 || echo 0)/$([ -w "$TPL_CONF" ] && echo 1 || echo 0) DIR=$([ -w "$DATA_DIR/config" ] && echo 1 || echo 0)"
+            echo "ERR:write-failed:$2 EXT=$([ -f "$EXT_CONF" ] && echo 1 || echo 0)/$([ -w "$EXT_CONF" ] && echo 1 || echo 0) TPL=$([ -f "$TPL_CONF" ] && echo 1 || echo 0)/$([ -w "$TPL_CONF" ] && echo 1 || echo 0) DIR=$([ -w "$CONF_DIR" ] && echo 1 || echo 0)"
             exit 1
         fi ;;
     start-watch)
-        # 立即拉起守护进程（先清掉旧的，避免多开）
         pkill -f "[f]ps_unlock.sh watch" 2>/dev/null
         nohup sh "$0" watch >/dev/null 2>&1 &
         echo "OK:watch-started" ;;
-    *) echo "ERR:usage status|apply|restore|watch|set|diag|confpath|start-watch" ; exit 1 ;;
+    *) echo "ERR:usage status|apply|restore|watch|templates|spoof|mode|pkgs|tpl-save|tpl-del|set|confpath|start-watch" ; exit 1 ;;
 esac

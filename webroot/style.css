@@ -211,7 +211,7 @@ h1, h2, p { margin: 0; }
   overflow-y: auto;
   overflow-x: hidden;
   -webkit-overflow-scrolling: touch;
-  padding: 4px 18px 26px;
+  padding: 4px 18px 40px;
   scrollbar-width: none;
 }
 .viewport::-webkit-scrollbar { display: none; }
@@ -1258,6 +1258,230 @@ h1, h2, p { margin: 0; }
   color: var(--accent);
 }
 .opt4 button:disabled { opacity: 0.55; }
+
+/* ── 机型模板（游戏帧率） ─────────────────────────────────── */
+.tpl-row {
+  position: relative;
+  display: flex;
+  gap: 9px;
+  overflow-x: auto;
+  margin: 12px -2px 2px;
+  padding: 2px 2px 8px;
+  scrollbar-width: none;
+}
+.tpl-row::-webkit-scrollbar { display: none; }
+/* 边缘渐隐，避免滚到中间的卡片被硬切一半 */
+.tpl-row {
+  -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 10px, #000 calc(100% - 10px), transparent 100%);
+  mask-image: linear-gradient(90deg, transparent 0, #000 10px, #000 calc(100% - 10px), transparent 100%);
+}
+
+.tpl-card {
+  flex: none;
+  width: 148px;
+  padding: 11px 12px 12px;
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  background: var(--bg-elev);
+  text-align: left;
+  transition: border-color 200ms ease-out, background 200ms ease-out, transform 160ms ease-out;
+}
+.tpl-card:active { transform: scale(0.975); }
+.tpl-card b {
+  display: block;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text);
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tpl-card small {
+  display: block;
+  margin-top: 5px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tpl-tag {
+  display: inline-block;
+  margin-bottom: 7px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  font-size: 9.5px;
+  font-weight: 650;
+  letter-spacing: 0.02em;
+}
+.tpl-tag.low { color: var(--accent); background: var(--accent-dim); }
+.tpl-tag.high { color: var(--warn); background: var(--warn-dim); }
+.tpl-card.is-on {
+  border-color: rgba(56, 224, 160, 0.42);
+  background: linear-gradient(160deg, rgba(56, 224, 160, 0.12), rgba(56, 224, 160, 0.03));
+}
+.tpl-card.is-on b { color: var(--accent); }
+
+.tpl-target-box { margin-top: 12px; }
+.tpl-full { margin-top: 12px; }
+
+/* 自定义模板卡与删除角标 */
+.tpl-add {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  border-style: dashed;
+  border-color: var(--line-strong);
+  background: transparent;
+}
+.tpl-add b { color: var(--text-2); font-size: 12.5px; }
+.tpl-add small { font-family: var(--font-ui); font-size: 10.5px; margin-top: 4px; }
+.tpl-remove {
+  display: block;
+  margin-top: 12px;
+  padding: 8px 14px;
+  width: 100%;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 92, 92, 0.28);
+  background: var(--danger-dim);
+  color: var(--danger);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.dcard-sub {
+  margin: 18px 0 8px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--text-3);
+}
+
+#fps-pkgs .freq-chip {
+  font-size: 10.5px;
+  padding: 5px 5px 5px 10px;
+}
+#fps-pkgs .freq-chip button { width: 18px; height: 18px; font-size: 11px; }
+
+.mini-add {
+  margin-top: 10px;
+  padding: 8px 14px;
+  border-radius: 10px;
+  border: 1px dashed var(--line-strong);
+  background: transparent;
+  color: var(--text-3);
+  font-size: 12px;
+  font-weight: 600;
+}
+.mini-add:active { color: var(--accent); border-color: var(--accent); }
+
+.warn-note { color: var(--warn) !important; }
+
+/* ── 底部表单（自定义模板 / 添加游戏） ────────────────────── */
+.sheet-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  display: flex;
+  align-items: flex-end;
+  background: rgba(0, 0, 0, 0.5);
+  opacity: 0;
+  transition: opacity 200ms ease-out;
+}
+.sheet-mask.show { opacity: 1; }
+.sheet-panel {
+  width: 100%;
+  max-height: 88vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  border-top: 1px solid var(--line-strong);
+  border-radius: 20px 20px 0 0;
+  transform: translateY(24px);
+  transition: transform 260ms var(--ease);
+}
+.sheet-mask.show .sheet-panel { transform: none; }
+.sheet-h {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 16px 18px 8px;
+}
+.sheet-h b { font-size: 15px; font-weight: 700; letter-spacing: -0.01em; }
+.sheet-x {
+  width: 28px;
+  height: 28px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--bg-elev);
+  color: var(--text-3);
+  font-size: 12px;
+  line-height: 1;
+}
+.sheet-body {
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding: 6px 18px 4px;
+}
+.sheet-field { display: block; margin-bottom: 12px; }
+.sheet-label {
+  display: block;
+  margin-bottom: 6px;
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+.sheet-label i { color: var(--warn); font-style: normal; margin-left: 3px; }
+.sheet-field input {
+  width: 100%;
+  height: 42px;
+  padding: 0 12px;
+  border-radius: 11px;
+  border: 1px solid var(--line);
+  background: var(--bg-elev);
+  color: var(--text);
+  font-size: 13px;
+  font-family: var(--font-mono);
+}
+.sheet-field input:focus {
+  outline: none;
+  border-color: rgba(56, 224, 160, 0.5);
+}
+.sheet-field input::placeholder { color: var(--text-3); }
+.sheet-seg { margin-top: 2px; }
+.sheet-hint {
+  margin: 2px 0 4px;
+  font-size: 11px;
+  line-height: 1.65;
+  color: var(--text-3);
+}
+.sheet-f {
+  display: flex;
+  gap: 10px;
+  padding: 12px 18px calc(14px + env(safe-area-inset-bottom));
+  border-top: 1px solid var(--line);
+  background: var(--bg);
+}
+.sheet-f button {
+  flex: 1;
+  height: 44px;
+  border-radius: 13px;
+  font-size: 13.5px;
+  font-weight: 650;
+}
+.sheet-cancel {
+  border: 1px solid var(--line);
+  background: var(--bg-elev);
+  color: var(--text-2);
+}
+.sheet-ok {
+  border: 1px solid rgba(56, 224, 160, 0.4);
+  background: var(--accent-dim);
+  color: var(--accent);
+}
 
 .freq-apps {
   display: flex;

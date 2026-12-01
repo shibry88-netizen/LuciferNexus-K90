@@ -1053,262 +1053,115 @@ do_thermal() {
     echo "GPU:$(cat /sys/class/kgsl/kgsl-3d0/devfreq/max_freq 2>/dev/null)"
 }
 
-# ── 游戏帧率解锁 ──
-# ── 游戏帧率：内联兜底（不依赖 fps_unlock.sh 是否存在）────────
-# 执行桥路径异常 / 模块更新未完成时，$MODDIR/scripts/game/fps_unlock.sh 可能
-# 找不到，原实现会整条链路哑掉（= "当前机型未知 / 写入失败"）。
-# 这里用纯 shell 实现最小闭环：读配置 / 写配置 / resetprop 伪装。
-GFPS_SPOOF_MODEL="2604FRK1EC"
-GFPS_SPOOF_MARKET="REDMI K90 Ultra"
-GFPS_SPOOF_DEVICE="warsaw"
-GFPS_SPOOF_PROP_SRC="$MODDIR/scripts/game/spoof.prop"
-GFPS_SPOOF_PROP_DST="$MODDIR/system.prop"
-GFPS_SPOOF_KEYS="ro.product.model ro.product.marketname ro.product.device ro.product.name ro.build.product
-ro.product.system.model ro.product.system.device ro.product.system.name
-ro.product.vendor.model ro.product.vendor.device ro.product.vendor.name
-ro.product.odm.model ro.product.odm.device ro.product.odm.name
-ro.product.product.model ro.product.product.device ro.product.product.name"
-
-_gfps_read_env() {
-    local conf="$CONF_DIR/game_fps.conf" ln u=1 s=0
-    if [ -f "$conf" ]; then
-        while IFS= read -r ln || [ -n "$ln" ]; do
-            case "$ln" in
-                fps_unlock=*) case "${ln#fps_unlock=}" in 0|1) u="${ln#fps_unlock=}" ;; esac ;;
-                fps_spoof=*)  case "${ln#fps_spoof=}"  in 0|1) s="${ln#fps_spoof=}"  ;; esac ;;
-            esac
-        done < "$conf"
-    fi
-    printf '%s %s' "$u" "$s"
-}
-
-_gfps_write() {
-    local k="$1" v="$2" conf="$CONF_DIR/game_fps.conf" env u s ln chk=""
-    env=$(_gfps_read_env); u=${env% *}; s=${env#* }
-    [ "$k" = fps_unlock ] && u="$v"
-    [ "$k" = fps_spoof ]  && s="$v"
-    mkdir -p "$CONF_DIR" 2>/dev/null
-    printf '# game fps config\nfps_unlock=%s\nfps_spoof=%s\n' "$u" "$s" > "$conf" 2>/dev/null || return 1
-    [ -f "$conf" ] || return 1
-    while IFS= read -r ln || [ -n "$ln" ]; do
-        case "$ln" in "${k}="*) chk="${ln#*=}" ;; esac
-    done < "$conf"
-    [ "$chk" = "$v" ]
-}
-
-_gfps_find_resetprop() {
-    local c
-    for c in /data/adb/magisk/resetprop /data/adb/ksu/bin/resetprop /data/adb/ap/bin/resetprop; do
-        [ -x "$c" ] && { echo "$c"; return 0; }
-    done
-    for c in /data/adb/modules/*/system/bin/resetprop; do
-        [ -x "$c" ] && { echo "$c"; return 0; }
-    done
-    c=$(command -v resetprop 2>/dev/null)
-    [ -n "$c" ] && { echo "$c"; return 0; }
-    command -v magisk >/dev/null 2>&1 && { echo "magisk"; return 0; }
-    return 1
-}
-
-_gfps_setprop() {
-    local rp="$1" p="$2" v="$3"
-    if [ "$rp" = "magisk" ]; then
-        magisk --resetprop "$p" "$v" >/dev/null 2>&1
-    else
-        "$rp" "$p" "$v" >/dev/null 2>&1
-    fi
-}
-
-_gfps_inline_status() {
-    local env u s model refresh prop_on active rp
-    env=$(_gfps_read_env); u=${env% *}; s=${env#* }
-    model=$(getprop ro.product.model 2>/dev/null)
-    [ -n "$model" ] || model="未知"
-    refresh=$(settings get system peak_refresh_rate 2>/dev/null)
-    prop_on=0; [ -f "$GFPS_SPOOF_PROP_DST" ] && prop_on=1
-    active=0; [ "$model" = "$GFPS_SPOOF_MODEL" ] && active=1
-    rp=0; [ -n "$(_gfps_find_resetprop)" ] && rp=1
-    echo "ENABLED:${u}"
-    echo "SPOOF_CFG:${s}"
-    echo "SPOOF_PROP:${prop_on}"
-    echo "SPOOF_ACTIVE:${active}"
-    echo "SPOOF_ON:${prop_on}"
-    echo "SPOOF_MODEL:${GFPS_SPOOF_MARKET} (${GFPS_SPOOF_MODEL})"
-    echo "MODEL:${model}"
-    echo "REFRESH:${refresh}"
-    echo "INI_COUNT:0"
-    echo "GAME_RUNNING:$(pgrep -f com.tencent.tmgp.pubgmhd >/dev/null 2>&1 && echo 1 || echo 0)"
-    echo "RESETPROP:${rp}"
-}
-
-# system.prop 与 dex2oat 共用，按标记段隔离，只动 spoof 段
-_gfps_write_prop() {
-    local tmp="${GFPS_SPOOF_PROP_DST}.tmp" ln inside=0
-    [ -f "$GFPS_SPOOF_PROP_SRC" ] || return 1
-    : > "$tmp" 2>/dev/null || return 1
-    if [ -f "$GFPS_SPOOF_PROP_DST" ]; then
-        while IFS= read -r ln || [ -n "$ln" ]; do
-            case "$ln" in
-                "# >>> spoof >>>") inside=1; continue ;;
-                "# <<< spoof <<<") inside=0; continue ;;
-            esac
-            [ "$inside" = 0 ] && printf '%s\n' "$ln" >> "$tmp" 2>/dev/null
-        done < "$GFPS_SPOOF_PROP_DST"
-    fi
-    {
-        echo "# >>> spoof >>>"
-        cat "$GFPS_SPOOF_PROP_SRC"
-        echo "# <<< spoof <<<"
-    } >> "$tmp" 2>/dev/null
-    mv -f "$tmp" "$GFPS_SPOOF_PROP_DST" 2>/dev/null
-}
-
-_gfps_drop_prop() {
-    local tmp="${GFPS_SPOOF_PROP_DST}.tmp" ln inside=0 keep=0
-    [ -f "$GFPS_SPOOF_PROP_DST" ] || return 0
-    : > "$tmp" 2>/dev/null || return 1
-    while IFS= read -r ln || [ -n "$ln" ]; do
-        case "$ln" in
-            "# >>> spoof >>>") inside=1; continue ;;
-            "# <<< spoof <<<") inside=0; continue ;;
-        esac
-        [ "$inside" = 0 ] && printf '%s\n' "$ln" >> "$tmp" 2>/dev/null
-    done < "$GFPS_SPOOF_PROP_DST"
-    while IFS= read -r ln || [ -n "$ln" ]; do
-        case "$ln" in
-            ''|'#'*) continue ;;
-            *=*) keep=1 ;;
-        esac
-    done < "$tmp"
-    if [ "$keep" = 1 ]; then
-        mv -f "$tmp" "$GFPS_SPOOF_PROP_DST" 2>/dev/null
-    else
-        rm -f "$tmp" "$GFPS_SPOOF_PROP_DST" 2>/dev/null
-    fi
-    return 0
-}
-
-_gfps_prop_ok() {
-    local ln f=0
-    [ -f "$GFPS_SPOOF_PROP_DST" ] || return 1
-    while IFS= read -r ln || [ -n "$ln" ]; do
-        case "$ln" in "ro.product.model=$GFPS_SPOOF_MODEL") f=1 ;; esac
-    done < "$GFPS_SPOOF_PROP_DST"
-    [ "$f" = 1 ]
-}
-
-_gfps_inline_spoof_on() {
-    local orig="$CONF_DIR/game_props_orig.conf" p v rp
-    if [ ! -f "$orig" ]; then
-        {
-            for p in $GFPS_SPOOF_KEYS; do
-                v=$(getprop "$p" 2>/dev/null)
-                [ -n "$v" ] && echo "$p=$v"
-            done
-        } > "$orig" 2>/dev/null
-    fi
-    # 核心：写 system.prop 的 spoof 段，重启后由框架在 zygote 之前应用
-    _gfps_write_prop
-    # 有 resetprop 就顺带改运行期属性
-    rp=$(_gfps_find_resetprop)
-    [ -n "$rp" ] && [ -f "$GFPS_SPOOF_PROP_SRC" ] && {
-        while IFS= read -r ln || [ -n "$ln" ]; do
-            case "$ln" in
-                ro.*=*)
-                    p="${ln%%=*}"; v="${ln#*=}"
-                    [ -n "$v" ] && _gfps_setprop "$rp" "$p" "$v"
-                    ;;
-            esac
-        done < "$GFPS_SPOOF_PROP_SRC"
-    }
-    return 0
-}
-
-_gfps_inline_spoof_off() {
-    # 摘掉 spoof 段，下次开机不再应用；dex2oat 段保留
-    _gfps_drop_prop
-    local orig="$CONF_DIR/game_props_orig.conf" ln p v rp
-    rp=$(_gfps_find_resetprop)
-    [ -n "$rp" ] && [ -f "$orig" ] && {
-        while IFS= read -r ln || [ -n "$ln" ]; do
-            case "$ln" in
-                ro.*=*)
-                    p="${ln%%=*}"; v="${ln#*=}"
-                    [ -n "$v" ] && _gfps_setprop "$rp" "$p" "$v"
-                    ;;
-            esac
-        done < "$orig"
-    }
-    rm -f "$CONF_DIR/.fps_spoof_on" 2>/dev/null
-}
-
+# ── 游戏帧率 / 机型伪装 ──
+# 全部逻辑集中在 scripts/game/fps_unlock.sh：
+#   模板库、属性族展开、原值快照、system.prop 落盘、resetprop 同步。
+# ctl 只做参数校验与转发，避免两份实现漂移。
 do_gamefps() {
     local op="${2:-get}"
     local FPS="$MODDIR/scripts/game/fps_unlock.sh"
-    local CONF="$CONF_DIR/game_fps.conf"
-    local TPL="$MODDIR/scripts/game/fps_config.conf"
     local have_fps=0; [ -f "$FPS" ] && have_fps=1
+
+    if [ "$have_fps" != 1 ]; then
+        if [ "$op" = "get" ]; then
+            echo "ENABLED:1"
+            echo "SPOOF_CFG:0"
+            echo "SPOOF_PROP:0"
+            echo "SPOOF_ACTIVE:0"
+            echo "MODEL:未知"
+            echo "TEMPLATE_COUNT:0"
+        fi
+        echo "ERR:no-script"
+        return 1
+    fi
+
     case "$op" in
         get)
-            local out=""
-            [ "$have_fps" = 1 ] && out=$(sh "$FPS" status 2>/dev/null)
-            if [ -n "$out" ]; then echo "$out"; else _gfps_inline_status; fi
+            sh "$FPS" status 2>/dev/null
+            ;;
+        templates)
+            sh "$FPS" templates 2>/dev/null
             ;;
         on|off)
             local v=1; [ "$op" = "off" ] && v=0
-            local w="" ok=0
-            [ "$have_fps" = 1 ] && w=$(sh "$FPS" set fps_unlock "$v" 2>/dev/null)
-            case "$w" in OK:*) ok=1 ;; esac
-            [ "$ok" = 1 ] || { _gfps_write fps_unlock "$v" && ok=1; }
-            if [ "$ok" = 1 ]; then
-                if [ "$have_fps" = 1 ]; then
-                    if [ "$v" = 1 ]; then sh "$FPS" apply >/dev/null 2>&1; else sh "$FPS" restore >/dev/null 2>&1; fi
-                fi
-                log game INFO "WebUI 帧率解锁 -> $op"
-                echo "OK:$op"
-            else
-                log game WARN "帧率解锁开关写入失败 ($CONF)"
-                echo "ERR:write-failed MODDIR=$MODDIR FPS=$have_fps TPL=$([ -f "$TPL" ] && echo 1 || echo 0) DIR=$([ -w "$CONF_DIR" ] && echo 1 || echo 0)"
-            fi
+            local w
+            w=$(sh "$FPS" set fps_unlock "$v" 2>/dev/null)
+            case "$w" in
+                OK:*)
+                    if [ "$v" = 1 ]; then
+                        sh "$FPS" apply >/dev/null 2>&1
+                    else
+                        sh "$FPS" restore >/dev/null 2>&1
+                    fi
+                    log game INFO "WebUI 帧率解锁 -> $op"
+                    echo "OK:$op"
+                    ;;
+                *)
+                    log game WARN "帧率解锁开关写入失败 ($CONF_DIR/game_fps.conf)"
+                    echo "ERR:write-failed $w"
+                    ;;
+            esac
             ;;
         spoof)
-            local v="${3:-}"
-            case "$v" in on) v=1 ;; off) v=0 ;; *) echo "ERR:arg"; return 1 ;; esac
-            local w="" ok=0
-            [ "$have_fps" = 1 ] && w=$(sh "$FPS" set fps_spoof "$v" 2>/dev/null)
-            case "$w" in OK:*) ok=1 ;; esac
-            [ "$ok" = 1 ] || { _gfps_write fps_spoof "$v" && ok=1; }
-            if [ "$ok" = 1 ]; then
-                if [ "$v" = 0 ]; then
-                    [ "$have_fps" = 1 ] && sh "$FPS" spoof-off >/dev/null 2>&1
-                    _gfps_inline_spoof_off
-                    pkill -f "[f]ps_unlock.sh watch" 2>/dev/null
-                else
-                    # 核心路径是 system.prop + 重启：zygote 在开机时把
-                    # Build.MODEL 缓存成静态字段，运行期 resetprop 改不动它。
-                    if [ "$have_fps" = 1 ]; then
-                        sh "$FPS" spoof-on >/dev/null 2>&1
-                    fi
-                    # 子脚本没写成（不存在 / 路径错 / 不可写）时内联补齐
-                    _gfps_prop_ok || _gfps_inline_spoof_on
-                    [ "$have_fps" = 1 ] && sh "$FPS" start-watch >/dev/null 2>&1
-                fi
-                log game INFO "WebUI 机型伪装 -> $v"
-                echo "OK:spoof-$v"
-            else
-                log game WARN "机型伪装开关写入失败 ($CONF)"
-                echo "ERR:write-failed MODDIR=$MODDIR FPS=$have_fps TPL=$([ -f "$TPL" ] && echo 1 || echo 0) DIR=$([ -w "$CONF_DIR" ] && echo 1 || echo 0)"
-            fi
+            # spoof on <模板id> [full] | spoof off
+            local act="${3:-}" id="${4:-}" full="${5:-}" out
+            case "$act" in
+                on)
+                    out=$(sh "$FPS" spoof on "$id" "$full" 2>/dev/null)
+                    case "$out" in
+                        OK:*) log game INFO "WebUI 机型伪装 -> $out"; echo "$out" ;;
+                        *)    echo "ERR:spoof-failed $out" ;;
+                    esac
+                    ;;
+                off)
+                    sh "$FPS" spoof off >/dev/null 2>&1
+                    log game INFO "WebUI 机型伪装 -> off"
+                    echo "OK:spoof-off"
+                    ;;
+                *)
+                    echo "ERR:usage gamefps spoof on <id> [full] | spoof off"
+                    ;;
+            esac
             ;;
         apply)
-            [ "$have_fps" = 1 ] && sh "$FPS" apply >/dev/null 2>&1
+            sh "$FPS" apply >/dev/null 2>&1
             echo "OK:applied"
             ;;
+        mode)
+            local m="${3:-}" mo
+            mo=$(sh "$FPS" mode "$m" 2>/dev/null)
+            case "$mo" in
+                OK:*) log game INFO "WebUI 伪装范围 -> $m"; echo "$mo" ;;
+                *)    echo "ERR:mode $mo" ;;
+            esac
+            ;;
+        pkgs)
+            shift 2
+            sh "$FPS" pkgs "$@" 2>/dev/null
+            ;;
+        tpl-save)
+            local ts
+            shift 2
+            ts=$(sh "$FPS" tpl-save "$@" 2>/dev/null)
+            case "$ts" in
+                OK:*) log game INFO "WebUI 保存自定义模板"; echo "$ts" ;;
+                *)    echo "ERR:tpl-save $ts" ;;
+            esac
+            ;;
+        tpl-del)
+            local td
+            td=$(sh "$FPS" tpl-del "${3:-}" 2>/dev/null)
+            case "$td" in
+                OK:*) log game INFO "WebUI 删除自定义模板"; echo "$td" ;;
+                *)    echo "ERR:tpl-del $td" ;;
+            esac
+            ;;
         *)
-            echo "ERR:usage gamefps get|on|off|spoof|apply"
+            echo "ERR:usage gamefps get|on|off|templates|spoof|mode|pkgs|tpl-save|tpl-del|apply"
             ;;
     esac
 }
+
 
 # ── 重启设备（让 system.prop 在 zygote 启动前生效）──
 do_reboot() {
