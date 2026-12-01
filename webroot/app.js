@@ -831,26 +831,32 @@
     ctl('gamefps get').then(function (r) {
       var m = kv(r.out);
       var spoof = m.SPOOF_CFG === '1';
+      var active = m.SPOOF_ACTIVE === '1';
+      var propOn = m.SPOOF_PROP === '1';
       var modelNow = m.MODEL || '未知';
-      var modelLabel = m.SPOOF_ON === '1' ? modelNow + ' · 伪装中' : modelNow;
+      var modelLabel = active ? modelNow + ' · 伪装中' : modelNow;
+      var stateText = !spoof ? '未开启' : (active ? '已生效' : (propOn ? '已写入 · 重启后生效' : '待写入'));
       var html = heroHtml(meta.icon, '游戏帧率解锁', '当前机型：' + modelLabel) +
         cardHtml('解锁方式',
           specRow('系统刷新率', (m.REFRESH || '120') + ' Hz', true) +
           specRow('游戏配置文件', (m.INI_COUNT || '0') + ' 个已改写') +
           specRow('游戏进程', m.GAME_RUNNING === '1' ? '运行中' : '未运行') +
-          specRow('伪装状态', m.SPOOF_ON === '1' ? '已生效' : (spoof ? '待生效' : '未开启'), m.SPOOF_ON === '1'),
+          specRow('伪装状态', stateText, active),
           '同时做两件事：锁定系统 120Hz；改写和平精英的帧率配置，把各画质档上限拉到 120。' +
           '游戏首次启动后配置文件才会生成，若显示 0 个请先开一局游戏再点「立即应用」。') +
         cardHtml('机型伪装（高级）',
           '<div class="opt2" id="spoof-opt">' +
             '<button data-spoof="0" class="' + (spoof ? '' : 'is-on') + '">关闭<small>默认，推荐</small></button>' +
-            '<button data-spoof="1" class="' + (spoof ? 'is-on' : '') + '">开启<small>立即生效并常驻</small></button>' +
+            '<button data-spoof="1" class="' + (spoof ? 'is-on' : '') + '">开启<small>重启生效</small></button>' +
           '</div>',
-          '帧率档位由机型白名单决定，而校验发生在游戏冷启动的瞬间。开启后立即把机型伪装为 ' +
-          (m.SPOOF_MODEL || '已适配机型') + ' 并常驻，退出游戏不还原，否则下次冷启动又会读回真实机型。' +
-          '可能影响相机、银行类应用的机型判断，非必要不建议开启。') +
+          '游戏按机型白名单决定帧率档位，读的是游戏进程启动那一刻的 Build 字段。' +
+          '系统在开机时就把机型写进 zygote 缓存，所以运行中改属性对已启动的游戏无效。' +
+          '开启后会写入 system.prop，必须重启一次，让系统在游戏进程启动前读到 ' +
+          (m.SPOOF_MODEL || '目标机型') + '。' +
+          '重启后全局生效，相机、银行类应用也会看到伪装机型；不用时请关闭并再重启一次。') +
         cardHtml('操作',
           rowHtml('d-fps-apply', '立即应用', '改写游戏配置并锁定刷新率') +
+          rowHtml('d-reboot', '重启设备', spoof && !active ? '让伪装机型生效' : '重启以应用系统属性') +
           rowHtml('d-fps-restore', '还原', '恢复系统刷新率与机型'));
       detailShell(meta, html);
       qsa('#spoof-opt button').forEach(function (b) {
@@ -873,12 +879,21 @@
             }
             // 回读确认，避免"看似成功、重进又关"
             ctl('gamefps get').then(function (r2) {
-              var real = kv(r2.out).SPOOF_CFG === '1';
+              var mm = kv(r2.out);
+              var real = mm.SPOOF_CFG === '1';
               qsa('#spoof-opt button').forEach(function (x) { x.classList.remove('is-on'); });
               var tgt = document.querySelector('#spoof-opt button[data-spoof="' + (real ? '1' : '0') + '"]');
               if (tgt) tgt.classList.add('is-on');
               if (real === (v === '1')) {
-                toast(v === '1' ? '机型伪装已生效并常驻' : '机型伪装已关闭，机型已还原');
+                if (v === '1') {
+                  toast(mm.SPOOF_ACTIVE === '1' ? '伪装已生效' : '已写入 system.prop，重启手机后对游戏生效');
+                } else {
+                  toast('已关闭伪装，重启后完全还原');
+                }
+                // 状态行要跟着变，否则用户看到"未开启"会以为没生效
+                setTimeout(function () {
+                  if (state.detailId === 'gamefps') renderGameFpsDetail();
+                }, 600);
               } else {
                 toast('写入未生效：请检查 /data/adb/LuciferNexus/config 是否可写');
               }
@@ -887,6 +902,11 @@
         };
       });
       var a = $('d-fps-apply'), c = $('d-fps-restore');
+      var rb = $('d-reboot');
+      if (rb) rb.onclick = function () {
+        if (!confirm('重启设备以应用机型伪装？重启期间模块会重新加载。')) return;
+        ctl('reboot', true).then(function () { toast('设备将在 2 秒后重启'); });
+      };
       if (a) a.onclick = function () {
         ctl('gamefps apply', true).then(function () { toast('已应用'); setTimeout(renderGameFpsDetail, 900); });
       };

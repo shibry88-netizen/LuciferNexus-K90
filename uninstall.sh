@@ -102,6 +102,8 @@ if [ -f "$MODDIR/scripts/game/fps_unlock.sh" ]; then
     pkill -f "[f]ps_unlock.sh watch" 2>/dev/null || true
     echo "  已还原游戏帧率设置与机型属性"
 fi
+# 移除伪装段：本模块写入的机型伪装不能让它在卸载后继续生效
+rm -f "$MODDIR/system.prop" 2>/dev/null || true
 
 # ===================== 清理日志目录 =====================
 rm -rf "$MODDIR/log" 2>/dev/null || true

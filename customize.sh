@@ -1778,7 +1778,8 @@ else
 fi
 
 if [ "$INSTALL_COMPAT" = "1" ]; then
-    rm -rf "$MODPATH/scripts/game"
+    # 只移除三倍速相关文件，保留游戏帧率解锁（fps_unlock.sh / fps_config.conf / spoof.prop）
+    rm -f "$MODPATH/scripts/game/game_on.sh" "$MODPATH/scripts/game/game_off.sh" "$MODPATH/scripts/game/game_speed_state"
     log_info "兼容安装: 跳过游戏三倍速"
     ui_print "  >> 跳过游戏三倍速 (兼容安装)"
 elif [ -d "$MODPATH/scripts/game" ]; then
@@ -1962,6 +1963,8 @@ set_perm_recursive "$MODPATH" 0 0 0755 0644
 [ -f "$MODPATH/service.sh" ] && set_perm "$MODPATH/service.sh" 0 0 0755
 [ -f "$MODPATH/uninstall.sh" ] && set_perm "$MODPATH/uninstall.sh" 0 0 0755
 [ -f "$MODPATH/action.sh" ] && set_perm "$MODPATH/action.sh" 0 0 0755
+[ -f "$MODPATH/post-fs-data.sh" ] && set_perm "$MODPATH/post-fs-data.sh" 0 0 0755
+[ -f "$MODPATH/scripts/game/spoof.prop" ] && set_perm "$MODPATH/scripts/game/spoof.prop" 0 0 0644
 [ -d "$MODPATH/webroot" ] && set_perm_recursive "$MODPATH/webroot" 0 0 0755 0644
 [ -f "$MODPATH/nexus-cache/nexus-cache" ] && set_perm "$MODPATH/nexus-cache/nexus-cache" 0 0 0755
 [ -f "$MODPATH/scripts/vulkan/vk_env_scanner" ] && set_perm "$MODPATH/scripts/vulkan/vk_env_scanner" 0 0 0755
@@ -1971,6 +1974,57 @@ set_perm_recursive "$MODPATH" 0 0 0755 0644
 for _sh in "$MODPATH/scripts"/*.sh "$MODPATH/scripts"/*/*.sh "$MODPATH/scripts"/*/*/*.sh; do
     [ -f "$_sh" ] && set_perm "$_sh" 0 0 0755
 done
+
+# ── 机型伪装：按已有配置同步 system.prop ──────────────────────
+# 覆盖安装要保留上次的开关状态，否则会出现「开关开着但文件没写」的错位。
+# 该文件与 dex2oat 调优共用，因此只写 "# >>> spoof >>>" 标记段。
+_SPOOF_CONF="/data/adb/LuciferNexus/config/game_fps.conf"
+_SPOOF_ON=0
+if [ -f "$_SPOOF_CONF" ]; then
+    while IFS= read -r _ln || [ -n "$_ln" ]; do
+        case "$_ln" in
+            fps_spoof=*)
+                _v="${_ln#*=}"
+                _f="${_v%"${_v#?}"}"
+                [ "$_f" = "1" ] && _SPOOF_ON=1
+                ;;
+        esac
+    done < "$_SPOOF_CONF"
+fi
+# 先摘掉旧 spoof 段（保留 dex2oat 段）
+if [ -f "$MODPATH/system.prop" ]; then
+    _SP_TMP="$MODPATH/system.prop.inst"
+    : > "$_SP_TMP" 2>/dev/null
+    _SP_IN=0
+    while IFS= read -r _ln || [ -n "$_ln" ]; do
+        case "$_ln" in
+            "# >>> spoof >>>") _SP_IN=1; continue ;;
+            "# <<< spoof <<<") _SP_IN=0; continue ;;
+        esac
+        [ "$_SP_IN" = 0 ] && printf '%s\n' "$_ln" >> "$_SP_TMP" 2>/dev/null
+    done < "$MODPATH/system.prop"
+    mv -f "$_SP_TMP" "$MODPATH/system.prop" 2>/dev/null
+fi
+if [ "$_SPOOF_ON" = "1" ] && [ -f "$MODPATH/scripts/game/spoof.prop" ]; then
+    {
+        echo "# >>> spoof >>>"
+        cat "$MODPATH/scripts/game/spoof.prop"
+        echo "# <<< spoof <<<"
+    } >> "$MODPATH/system.prop" 2>/dev/null
+    log_ok "机型伪装: 已按配置写入 system.prop"
+else
+    # 关闭状态且没有其他段时删除文件
+    _SP_KEEP=0
+    if [ -f "$MODPATH/system.prop" ]; then
+        while IFS= read -r _ln || [ -n "$_ln" ]; do
+            case "$_ln" in
+                ''|'#'*) continue ;;
+                *=*) _SP_KEEP=1 ;;
+            esac
+        done < "$MODPATH/system.prop"
+    fi
+    [ "$_SP_KEEP" = "1" ] || rm -f "$MODPATH/system.prop" 2>/dev/null
+fi
 
 log_ok "权限设置完成"
 ui_print "  [OK] 权限设置完成"

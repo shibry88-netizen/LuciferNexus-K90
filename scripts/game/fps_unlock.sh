@@ -103,8 +103,19 @@ do_diag() {
 }
 PKG_MAIN="com.tencent.tmgp.pubgmhd"
 PKG_QQ="com.tencent.tmgp.sgame"
-STATE_SPOOF="$MODDIR/.fps_spoof_on"
+# 状态文件放外置目录，模块目录可能只读
+STATE_SPOOF="$DATA_DIR/.fps_spoof_on"
 BACKUP_DIR="$MODDIR/scripts/game/.backup"
+# 伪装属性模板 → 模块根目录的 system.prop（由框架在 post-fs-data 阶段应用）
+SPOOF_PROP_SRC="$MODDIR/scripts/game/spoof.prop"
+SPOOF_PROP_DST="$MODDIR/system.prop"
+ORIG_PROPS="$MODDIR/.orig_props"
+# 需要伪装 / 还原的全部属性（含分区变体，游戏会交叉校验 model 与 device）
+SPOOF_KEYS="ro.product.model ro.product.marketname ro.product.device ro.product.name ro.build.product
+ro.product.system.model ro.product.system.device ro.product.system.name
+ro.product.vendor.model ro.product.vendor.device ro.product.vendor.name
+ro.product.odm.model ro.product.odm.device ro.product.odm.name
+ro.product.product.model ro.product.product.device ro.product.product.name"
 
 # 目标伪装机型：REDMI K90 Ultra（代号 warsaw，型号 2604FRK1EC）
 # 骁龙 8 Elite + 165Hz 高刷游戏手机，与 K90 同为 Adreno 830 平台，
@@ -205,41 +216,144 @@ apply_game_ini() {
     echo "$n"
 }
 
+# ── resetprop 探测 ──────────────────────────────────────────
+# KernelSU / APatch 默认不带 resetprop；Magisk 放在 /data/adb/magisk/。
+# 找不到也不影响核心功能 —— 重启后的 system.prop 才是真正生效路径。
+find_resetprop() {
+    local c
+    for c in /data/adb/magisk/resetprop /data/adb/ksu/bin/resetprop /data/adb/ap/bin/resetprop; do
+        [ -x "$c" ] && { echo "$c"; return 0; }
+    done
+    for c in /data/adb/modules/*/system/bin/resetprop; do
+        [ -x "$c" ] && { echo "$c"; return 0; }
+    done
+    c=$(command -v resetprop 2>/dev/null)
+    [ -n "$c" ] && { echo "$c"; return 0; }
+    command -v magisk >/dev/null 2>&1 && { echo "magisk"; return 0; }
+    return 1
+}
+
+setprop_via() {
+    local rp="$1" p="$2" v="$3"
+    if [ "$rp" = "magisk" ]; then
+        magisk --resetprop "$p" "$v" >/dev/null 2>&1
+    else
+        "$rp" "$p" "$v" >/dev/null 2>&1
+    fi
+}
+
+# 把 spoof.prop 逐条写进当前属性区。
+# 只让 getprop 立即变化，对「已在运行」的 App 无效（Build 字段已缓存），
+# 真正对游戏生效必须等重启后 zygote 重新读取 system.prop。
+spoof_apply_live() {
+    local rp p v ln n=0
+    [ -f "$SPOOF_PROP_SRC" ] || return 1
+    rp=$(find_resetprop) || return 1
+    while IFS= read -r ln || [ -n "$ln" ]; do
+        case "$ln" in
+            ''|'#'*) continue ;;
+            ro.*=*)
+                p="${ln%%=*}"; v="${ln#*=}"
+                [ -n "$v" ] || continue
+                setprop_via "$rp" "$p" "$v"
+                n=$((n + 1))
+                ;;
+        esac
+    done < "$SPOOF_PROP_SRC"
+    [ "$n" -gt 0 ]
+}
+
+# system.prop 与 dex2oat 调优共用（Magisk 只认模块根目录这一个文件名），
+# 用标记段隔离：写入/移除时只动自己的段，另一段原样保留。
+spoof_write_prop() {
+    local tmp="${SPOOF_PROP_DST}.tmp" ln inside=0
+    [ -f "$SPOOF_PROP_SRC" ] || return 1
+    : > "$tmp" 2>/dev/null || return 1
+    if [ -f "$SPOOF_PROP_DST" ]; then
+        while IFS= read -r ln || [ -n "$ln" ]; do
+            case "$ln" in
+                "# >>> spoof >>>") inside=1; continue ;;
+                "# <<< spoof <<<") inside=0; continue ;;
+            esac
+            [ "$inside" = 0 ] && printf '%s\n' "$ln" >> "$tmp" 2>/dev/null
+        done < "$SPOOF_PROP_DST"
+    fi
+    {
+        echo "# >>> spoof >>>"
+        cat "$SPOOF_PROP_SRC"
+        echo "# <<< spoof <<<"
+    } >> "$tmp" 2>/dev/null
+    mv -f "$tmp" "$SPOOF_PROP_DST" 2>/dev/null
+}
+
+spoof_drop_prop() {
+    local tmp="${SPOOF_PROP_DST}.tmp" ln inside=0 keep=0
+    [ -f "$SPOOF_PROP_DST" ] || return 0
+    : > "$tmp" 2>/dev/null || return 1
+    while IFS= read -r ln || [ -n "$ln" ]; do
+        case "$ln" in
+            "# >>> spoof >>>") inside=1; continue ;;
+            "# <<< spoof <<<") inside=0; continue ;;
+        esac
+        [ "$inside" = 0 ] && printf '%s\n' "$ln" >> "$tmp" 2>/dev/null
+    done < "$SPOOF_PROP_DST"
+    # 摘掉后是否还有有效属性（dex2oat 段）？没有就删文件，避免 dex2oat 误判
+    while IFS= read -r ln || [ -n "$ln" ]; do
+        case "$ln" in
+            ''|'#'*) continue ;;
+            *=*) keep=1 ;;
+        esac
+    done < "$tmp"
+    if [ "$keep" = 1 ]; then
+        mv -f "$tmp" "$SPOOF_PROP_DST" 2>/dev/null
+    else
+        rm -f "$tmp" "$SPOOF_PROP_DST" 2>/dev/null
+    fi
+    return 0
+}
+
 spoof_on() {
-    [ -f "$STATE_SPOOF" ] && return 0
-    resetprop ro.product.model "$SPOOF_MODEL" 2>/dev/null
-    resetprop ro.product.marketname "$SPOOF_MARKET" 2>/dev/null
-    resetprop ro.product.device "$SPOOF_DEVICE" 2>/dev/null
-    resetprop ro.product.name "$SPOOF_PRODUCT" 2>/dev/null
+    save_orig_props
+    # 1) 落 system.prop —— 框架在 post-fs-data（zygote 之前）应用，
+    #    这是唯一能让 Build.MODEL 对游戏生效的路径
+    spoof_write_prop
+    # 2) 有 resetprop 就顺带改运行期属性（getprop 立刻变，供状态回读）
+    spoof_apply_live
     touch "$STATE_SPOOF" 2>/dev/null
-    logf "INFO" "机型伪装已启用: $SPOOF_MARKET ($SPOOF_MODEL)"
+    logf "INFO" "机型伪装已写入: $SPOOF_MARKET ($SPOOF_MODEL)，重启后对游戏生效"
 }
 
 spoof_off() {
-    [ -f "$STATE_SPOOF" ] || return 0
-    # 从 .orig_props 逐项还原真实值；缺项时跳过，绝不写空串（写空会让机型属性残缺）
-    local p v
-    for p in ro.product.model ro.product.marketname ro.product.device ro.product.name; do
-        v=$(grep "^${p}=" "$MODDIR/.orig_props" 2>/dev/null | head -1 | cut -d'=' -f2-)
-        [ -n "$v" ] && resetprop "$p" "$v" 2>/dev/null
-    done
-    # .orig_props 缺失时兜底：从当前值里剔除伪装值，避免留下 K90 Ultra 的残留
-    if [ ! -f "$MODDIR/.orig_props" ]; then
-        [ "$(getprop ro.product.model 2>/dev/null)" = "$SPOOF_MODEL" ] && resetprop ro.product.model "" 2>/dev/null
+    # 移除 spoof 段：下次开机不再应用，zygote 读回真机型号
+    spoof_drop_prop
+    # 还原运行期属性（有 resetprop 时）
+    local rp p v ln
+    rp=$(find_resetprop)
+    if [ -n "$rp" ] && [ -f "$ORIG_PROPS" ]; then
+        while IFS= read -r ln || [ -n "$ln" ]; do
+            case "$ln" in
+                ro.*=*)
+                    p="${ln%%=*}"; v="${ln#*=}"
+                    [ -n "$v" ] || continue
+                    setprop_via "$rp" "$p" "$v"
+                    ;;
+            esac
+        done < "$ORIG_PROPS"
     fi
     rm -f "$STATE_SPOOF" 2>/dev/null
-    logf "INFO" "机型伪装已还原"
+    logf "INFO" "机型伪装已关闭（system.prop 已移除）"
 }
 
-# 记录真实机型，供还原使用（只记录一次）
+# 记录真实属性值，供关闭时还原（只记录一次）
 save_orig_props() {
-    [ -f "$MODDIR/.orig_props" ] && return 0
+    [ -f "$ORIG_PROPS" ] && return 0
     {
-        echo "ro.product.model=$(getprop ro.product.model)"
-        echo "ro.product.marketname=$(getprop ro.product.marketname)"
-        echo "ro.product.device=$(getprop ro.product.device)"
-        echo "ro.product.name=$(getprop ro.product.name)"
-    } > "$MODDIR/.orig_props" 2>/dev/null
+        local p v
+        for p in $SPOOF_KEYS; do
+            v=$(getprop "$p" 2>/dev/null)
+            [ -n "$v" ] && echo "$p=$v"
+        done
+    } > "$ORIG_PROPS" 2>/dev/null
 }
 
 game_running() {
@@ -260,7 +374,7 @@ do_restore() {
     spoof_off
     settings put system min_refresh_rate 60.0 2>/dev/null
     settings put system peak_refresh_rate 120.0 2>/dev/null
-    rm -f "$MODDIR/.orig_props" 2>/dev/null
+    rm -f "$ORIG_PROPS" 2>/dev/null
     logf "INFO" "帧率解锁已还原"
     echo "OK:restored"
 }
@@ -270,35 +384,36 @@ do_status() {
     local spoof=$(cfg fps_spoof 0)
     local ini_n=0 f
     for f in $(find_game_ini "$PKG_MAIN"); do ini_n=$((ini_n + 1)); done
-    local cur_model=$(getprop ro.product.model)
+    local cur_model=$(getprop ro.product.model 2>/dev/null)
     local refresh=$(settings get system peak_refresh_rate 2>/dev/null)
+    # 三个独立事实：配置是否开 / system.prop 是否就位 / 属性当前是否已是伪装值
+    local prop_on=0; [ -f "$SPOOF_PROP_DST" ] && prop_on=1
+    local active=0; [ "$cur_model" = "$SPOOF_MODEL" ] && active=1
     echo "ENABLED:${enabled}"
     echo "SPOOF_CFG:${spoof}"
-    echo "SPOOF_ON:$([ -f "$STATE_SPOOF" ] && echo 1 || echo 0)"
+    echo "SPOOF_PROP:${prop_on}"
+    echo "SPOOF_ACTIVE:${active}"
+    echo "SPOOF_ON:${prop_on}"
     echo "SPOOF_MODEL:${SPOOF_MARKET} (${SPOOF_MODEL})"
     echo "MODEL:${cur_model}"
     echo "REFRESH:${refresh}"
     echo "INI_COUNT:${ini_n}"
     echo "GAME_RUNNING:$(game_running)"
+    echo "RESETPROP:$([ -n "$(find_resetprop)" ] && echo 1 || echo 0)"
 }
 
 do_watch() {
-    # 常驻维持伪装。早期版本是「检测到游戏进程才伪装、退出即还原」，
-    # 但游戏在启动瞬间就读取机型决定帧率档位，等进程起来已经晚了；
-    # 且退出即还原会让下一次冷启动又读到真实机型。改为：配置开着就常驻，
-    # 只在属性被系统重置时补写。
+    # 常驻守护。system.prop 是持久化的，正常情况下无需干预；
+    # 这里只兜「system.prop 被手工删掉」和「运行期属性被系统重置」两种情况。
     while true; do
         local spoof
         spoof=$(cfg fps_spoof 0)
         if [ "$spoof" = "1" ]; then
-            if [ ! -f "$STATE_SPOOF" ]; then
-                save_orig_props
-                spoof_on
-            fi
-        else
-            [ -f "$STATE_SPOOF" ] && spoof_off
+            [ -f "$SPOOF_PROP_DST" ] || { save_orig_props; spoof_on; }
+        elif [ -f "$SPOOF_PROP_DST" ]; then
+            spoof_off
         fi
-        sleep 5
+        sleep 10
     done
 }
 

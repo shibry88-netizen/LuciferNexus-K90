@@ -1,0 +1,31 @@
+# ─────────────────────────────────────────────────────────────
+# 机型伪装属性（系统级）
+# 由 Magisk / KernelSU 的 system.prop 机制在 post-fs-data 阶段应用，
+# 此时 zygote 尚未启动，Build.MODEL / Build.DEVICE 会被正确污染。
+#
+# 目标：REDMI K90 Ultra (warsaw / 2604FRK1EC)
+# 与真机同为 Redmi 品牌 + 骁龙 8 Elite + Adreno 830。
+# brand / manufacturer 保持真机值（Redmi / Xiaomi），与原机型一致，
+# 只替换 model / device / name 及分区变体，避免品牌与指纹冲突被识别。
+# ─────────────────────────────────────────────────────────────
+ro.product.model=2604FRK1EC
+ro.product.marketname=REDMI K90 Ultra
+ro.product.device=warsaw
+ro.product.name=warsaw
+ro.build.product=warsaw
+
+ro.product.system.model=2604FRK1EC
+ro.product.system.device=warsaw
+ro.product.system.name=warsaw
+
+ro.product.vendor.model=2604FRK1EC
+ro.product.vendor.device=warsaw
+ro.product.vendor.name=warsaw
+
+ro.product.odm.model=2604FRK1EC
+ro.product.odm.device=warsaw
+ro.product.odm.name=warsaw
+
+ro.product.product.model=2604FRK1EC
+ro.product.product.device=warsaw
+ro.product.product.name=warsaw

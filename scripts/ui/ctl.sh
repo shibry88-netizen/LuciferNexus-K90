@@ -722,6 +722,13 @@ do_thermal() {
 GFPS_SPOOF_MODEL="2604FRK1EC"
 GFPS_SPOOF_MARKET="REDMI K90 Ultra"
 GFPS_SPOOF_DEVICE="warsaw"
+GFPS_SPOOF_PROP_SRC="$MODDIR/scripts/game/spoof.prop"
+GFPS_SPOOF_PROP_DST="$MODDIR/system.prop"
+GFPS_SPOOF_KEYS="ro.product.model ro.product.marketname ro.product.device ro.product.name ro.build.product
+ro.product.system.model ro.product.system.device ro.product.system.name
+ro.product.vendor.model ro.product.vendor.device ro.product.vendor.name
+ro.product.odm.model ro.product.odm.device ro.product.odm.name
+ro.product.product.model ro.product.product.device ro.product.product.name"
 
 _gfps_read_env() {
     local conf="$CONF_DIR/game_fps.conf" ln u=1 s=0
@@ -750,49 +757,150 @@ _gfps_write() {
     [ "$chk" = "$v" ]
 }
 
+_gfps_find_resetprop() {
+    local c
+    for c in /data/adb/magisk/resetprop /data/adb/ksu/bin/resetprop /data/adb/ap/bin/resetprop; do
+        [ -x "$c" ] && { echo "$c"; return 0; }
+    done
+    for c in /data/adb/modules/*/system/bin/resetprop; do
+        [ -x "$c" ] && { echo "$c"; return 0; }
+    done
+    c=$(command -v resetprop 2>/dev/null)
+    [ -n "$c" ] && { echo "$c"; return 0; }
+    command -v magisk >/dev/null 2>&1 && { echo "magisk"; return 0; }
+    return 1
+}
+
+_gfps_setprop() {
+    local rp="$1" p="$2" v="$3"
+    if [ "$rp" = "magisk" ]; then
+        magisk --resetprop "$p" "$v" >/dev/null 2>&1
+    else
+        "$rp" "$p" "$v" >/dev/null 2>&1
+    fi
+}
+
 _gfps_inline_status() {
-    local env u s model refresh
+    local env u s model refresh prop_on active rp
     env=$(_gfps_read_env); u=${env% *}; s=${env#* }
     model=$(getprop ro.product.model 2>/dev/null)
     [ -n "$model" ] || model="未知"
     refresh=$(settings get system peak_refresh_rate 2>/dev/null)
+    prop_on=0; [ -f "$GFPS_SPOOF_PROP_DST" ] && prop_on=1
+    active=0; [ "$model" = "$GFPS_SPOOF_MODEL" ] && active=1
+    rp=0; [ -n "$(_gfps_find_resetprop)" ] && rp=1
     echo "ENABLED:${u}"
     echo "SPOOF_CFG:${s}"
-    echo "SPOOF_ON:0"
+    echo "SPOOF_PROP:${prop_on}"
+    echo "SPOOF_ACTIVE:${active}"
+    echo "SPOOF_ON:${prop_on}"
     echo "SPOOF_MODEL:${GFPS_SPOOF_MARKET} (${GFPS_SPOOF_MODEL})"
     echo "MODEL:${model}"
     echo "REFRESH:${refresh}"
     echo "INI_COUNT:0"
     echo "GAME_RUNNING:$(pgrep -f com.tencent.tmgp.pubgmhd >/dev/null 2>&1 && echo 1 || echo 0)"
+    echo "RESETPROP:${rp}"
+}
+
+# system.prop 与 dex2oat 共用，按标记段隔离，只动 spoof 段
+_gfps_write_prop() {
+    local tmp="${GFPS_SPOOF_PROP_DST}.tmp" ln inside=0
+    [ -f "$GFPS_SPOOF_PROP_SRC" ] || return 1
+    : > "$tmp" 2>/dev/null || return 1
+    if [ -f "$GFPS_SPOOF_PROP_DST" ]; then
+        while IFS= read -r ln || [ -n "$ln" ]; do
+            case "$ln" in
+                "# >>> spoof >>>") inside=1; continue ;;
+                "# <<< spoof <<<") inside=0; continue ;;
+            esac
+            [ "$inside" = 0 ] && printf '%s\n' "$ln" >> "$tmp" 2>/dev/null
+        done < "$GFPS_SPOOF_PROP_DST"
+    fi
+    {
+        echo "# >>> spoof >>>"
+        cat "$GFPS_SPOOF_PROP_SRC"
+        echo "# <<< spoof <<<"
+    } >> "$tmp" 2>/dev/null
+    mv -f "$tmp" "$GFPS_SPOOF_PROP_DST" 2>/dev/null
+}
+
+_gfps_drop_prop() {
+    local tmp="${GFPS_SPOOF_PROP_DST}.tmp" ln inside=0 keep=0
+    [ -f "$GFPS_SPOOF_PROP_DST" ] || return 0
+    : > "$tmp" 2>/dev/null || return 1
+    while IFS= read -r ln || [ -n "$ln" ]; do
+        case "$ln" in
+            "# >>> spoof >>>") inside=1; continue ;;
+            "# <<< spoof <<<") inside=0; continue ;;
+        esac
+        [ "$inside" = 0 ] && printf '%s\n' "$ln" >> "$tmp" 2>/dev/null
+    done < "$GFPS_SPOOF_PROP_DST"
+    while IFS= read -r ln || [ -n "$ln" ]; do
+        case "$ln" in
+            ''|'#'*) continue ;;
+            *=*) keep=1 ;;
+        esac
+    done < "$tmp"
+    if [ "$keep" = 1 ]; then
+        mv -f "$tmp" "$GFPS_SPOOF_PROP_DST" 2>/dev/null
+    else
+        rm -f "$tmp" "$GFPS_SPOOF_PROP_DST" 2>/dev/null
+    fi
+    return 0
+}
+
+_gfps_prop_ok() {
+    local ln f=0
+    [ -f "$GFPS_SPOOF_PROP_DST" ] || return 1
+    while IFS= read -r ln || [ -n "$ln" ]; do
+        case "$ln" in "ro.product.model=$GFPS_SPOOF_MODEL") f=1 ;; esac
+    done < "$GFPS_SPOOF_PROP_DST"
+    [ "$f" = 1 ]
 }
 
 _gfps_inline_spoof_on() {
-    local orig="$CONF_DIR/game_props_orig.conf"
+    local orig="$CONF_DIR/game_props_orig.conf" p v rp
     if [ ! -f "$orig" ]; then
         {
-            echo "ro.product.model=$(getprop ro.product.model)"
-            echo "ro.product.marketname=$(getprop ro.product.marketname)"
-            echo "ro.product.device=$(getprop ro.product.device)"
-            echo "ro.product.name=$(getprop ro.product.name)"
+            for p in $GFPS_SPOOF_KEYS; do
+                v=$(getprop "$p" 2>/dev/null)
+                [ -n "$v" ] && echo "$p=$v"
+            done
         } > "$orig" 2>/dev/null
     fi
-    resetprop ro.product.model "$GFPS_SPOOF_MODEL" 2>/dev/null
-    resetprop ro.product.marketname "$GFPS_SPOOF_MARKET" 2>/dev/null
-    resetprop ro.product.device "$GFPS_SPOOF_DEVICE" 2>/dev/null
-    resetprop ro.product.name "$GFPS_SPOOF_DEVICE" 2>/dev/null
+    # 核心：写 system.prop 的 spoof 段，重启后由框架在 zygote 之前应用
+    _gfps_write_prop
+    # 有 resetprop 就顺带改运行期属性
+    rp=$(_gfps_find_resetprop)
+    [ -n "$rp" ] && [ -f "$GFPS_SPOOF_PROP_SRC" ] && {
+        while IFS= read -r ln || [ -n "$ln" ]; do
+            case "$ln" in
+                ro.*=*)
+                    p="${ln%%=*}"; v="${ln#*=}"
+                    [ -n "$v" ] && _gfps_setprop "$rp" "$p" "$v"
+                    ;;
+            esac
+        done < "$GFPS_SPOOF_PROP_SRC"
+    }
+    return 0
 }
 
 _gfps_inline_spoof_off() {
-    local orig="$CONF_DIR/game_props_orig.conf" ln p v
-    [ -f "$orig" ] || return 0
-    while IFS= read -r ln || [ -n "$ln" ]; do
-        case "$ln" in
-            ro.product.*)
-                p="${ln%%=*}"; v="${ln#*=}"
-                [ -n "$v" ] && resetprop "$p" "$v" 2>/dev/null
-                ;;
-        esac
-    done < "$orig"
+    # 摘掉 spoof 段，下次开机不再应用；dex2oat 段保留
+    _gfps_drop_prop
+    local orig="$CONF_DIR/game_props_orig.conf" ln p v rp
+    rp=$(_gfps_find_resetprop)
+    [ -n "$rp" ] && [ -f "$orig" ] && {
+        while IFS= read -r ln || [ -n "$ln" ]; do
+            case "$ln" in
+                ro.*=*)
+                    p="${ln%%=*}"; v="${ln#*=}"
+                    [ -n "$v" ] && _gfps_setprop "$rp" "$p" "$v"
+                    ;;
+            esac
+        done < "$orig"
+    }
+    rm -f "$CONF_DIR/.fps_spoof_on" 2>/dev/null
 }
 
 do_gamefps() {
@@ -837,14 +945,14 @@ do_gamefps() {
                     _gfps_inline_spoof_off
                     pkill -f "[f]ps_unlock.sh watch" 2>/dev/null
                 else
-                    # 关键：立即伪装。和平精英在启动瞬间就读取 ro.product.model 决定
-                    # 帧率档位，等检测到进程再伪装来不及 —— 必须常驻。
+                    # 核心路径是 system.prop + 重启：zygote 在开机时把
+                    # Build.MODEL 缓存成静态字段，运行期 resetprop 改不动它。
                     if [ "$have_fps" = 1 ]; then
                         sh "$FPS" spoof-on >/dev/null 2>&1
-                        sh "$FPS" start-watch >/dev/null 2>&1
-                    else
-                        _gfps_inline_spoof_on
                     fi
+                    # 子脚本没写成（不存在 / 路径错 / 不可写）时内联补齐
+                    _gfps_prop_ok || _gfps_inline_spoof_on
+                    [ "$have_fps" = 1 ] && sh "$FPS" start-watch >/dev/null 2>&1
                 fi
                 log game INFO "WebUI 机型伪装 -> $v"
                 echo "OK:spoof-$v"
@@ -861,6 +969,14 @@ do_gamefps() {
             echo "ERR:usage gamefps get|on|off|spoof|apply"
             ;;
     esac
+}
+
+# ── 重启设备（让 system.prop 在 zygote 启动前生效）──
+do_reboot() {
+    log module INFO "WebUI 请求重启设备"
+    echo "OK:rebooting"
+    sync 2>/dev/null
+    ( sleep 2; svc power reboot 2>/dev/null || reboot 2>/dev/null ) >/dev/null 2>&1 &
 }
 
 # ── 路径信息 ──
@@ -894,6 +1010,7 @@ case "$1" in
     conf-info)   do_conf_info ;;
     mvt-restart) pkill -f "[m]vt_thermal" 2>/dev/null; sleep 0.3; nohup sh "$MVT_SCRIPT" >/dev/null 2>&1 & echo "OK:restarted" ;;
     gamefps)     do_gamefps "$@" ;;
+    reboot)      do_reboot ;;
     bugreport)   do_bugreport ;;
     paths)       do_paths ;;
     *)           echo "ERR:unknown-command ${1:-}" ;;

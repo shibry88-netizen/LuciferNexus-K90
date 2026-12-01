@@ -172,6 +172,23 @@ generate_dex2oat_props() {
 
     dex2oat_log "编译模式: $compile_mode"
 
+    # 机型伪装段与本文件共享同一个 system.prop（Magisk 只认模块根目录这个名字）。
+    # 重建前先把 spoof 段摘出来，写完再追加回去，避免两个功能互相覆盖。
+    local _spoof_seg="${PROP_FILE}.sp"
+    : > "$_spoof_seg" 2>/dev/null
+    if [ -f "$PROP_FILE" ]; then
+        local _ln _in=0
+        while IFS= read -r _ln || [ -n "$_ln" ]; do
+            case "$_ln" in
+                "# >>> spoof >>>") _in=1 ;;
+            esac
+            [ "$_in" = 1 ] && printf '%s\n' "$_ln" >> "$_spoof_seg" 2>/dev/null
+            case "$_ln" in
+                "# <<< spoof <<<") _in=0 ;;
+            esac
+        done < "$PROP_FILE"
+    fi
+
     cat > "$PROP_FILE" << PROPS
 # dex2oat编译调整配置 - 由LOVE模块生成
 # CPU架构: $arch, 编译核心: $dex2oat_cpus ($thread_count线程)
@@ -228,6 +245,13 @@ dalvik.vm.image-dex2oat-cpu-set=$dex2oat_cpus
 # VM内存优化（说明：vm.* 为内核 sysctl 参数，resetprop 无法直接设置，
 # 由 apply_sysctl() 在运行时写入 /proc/sys/vm/*，见下方 sys.vm 文件持久化）
 PROPS
+
+    # 追加回机型伪装段
+    if [ -s "$_spoof_seg" ]; then
+        printf '\n' >> "$PROP_FILE"
+        cat "$_spoof_seg" >> "$PROP_FILE"
+    fi
+    rm -f "$_spoof_seg" 2>/dev/null
 
     # 生成内核 sysctl 持久化文件（供开机/服务重应用，避免重启后 VM 参数丢失）
     local SYSVM_FILE="$MODDIR/system/etc/sys.vm"
