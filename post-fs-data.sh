@@ -31,9 +31,9 @@ fi
 FIRST="${SPOOF%"${SPOOF#?}"}"
 [ "$FIRST" = "1" ] || SPOOF="0"
 
-# 仅游戏内模式由 Zygisk 在进程里改，绝不能写全局 system.prop，
-# 否则重启后整机都被伪装，per-app 就失去意义了。
-case "$MODE" in app*) SPOOF="0" ;; esac
+# v5.7.0 起移除 per-app（Zygisk 注入会被检测到匿名可执行映射），
+# 一律按整机处理。旧配置里残留的 spoof_mode=app 不再生效。
+[ -n "$MODE" ] || MODE="global"
 
 # 优先用 WebUI 按模板生成的外置属性文件；升级/首次安装时回退模块内示例
 SRC="/data/adb/LuciferNexus/config/spoof.prop"

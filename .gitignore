@@ -15,3 +15,7 @@ mvt_wall_bypass
 *.bak
 __pycache__/
 .DS_Store
+
+# v5.7.0 起移除 Zygisk per-app，本地源码保留但不再入库
+zygisk/
+zygisk_src/

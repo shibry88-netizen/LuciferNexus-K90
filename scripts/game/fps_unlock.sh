@@ -372,64 +372,31 @@ save_orig_props() {
     return 0
 }
 
-# ── per-app 伪装（Zygisk 伴生模块） ────────────────────────
-# 伴生模块读 $APP_CONF，在 preAppSpecialize（root）加载，
-# 只对 pkg= 白名单里的进程 hook 属性读取与 Build 字段，其它应用无感。
+# ── 伪装范围 ───────────────────────────────────────────────
+# v5.7.0 起移除 per-app：Zygisk 伴生模块会把注入器映射进每个 app 进程，
+# 留下匿名可执行段（检测软件直接命中），与「环境隐藏」目标冲突。
+# 现统一走整机 system.prop，配置里的 spoof_mode=app 不再生效。
 spoof_mode() {
-    local m
-    m=$(cfg_get spoof_mode)
-    [ "$m" = "app" ] && echo app || echo global
+    echo global
 }
 
+# 旧版本残留的伴生配置：清掉，避免 Zygisk 读到后继续注入
 zygisk_ready() {
-    [ -f "$MODDIR/zygisk/arm64-v8a.so" ] || return 1
-    return 0
+    return 1
 }
 
-# Zygisk 本体是否启用：官方 Magisk 查 settings，Zygisk Next 看模块目录
 zygisk_on() {
-    local v
-    if command -v magisk >/dev/null 2>&1; then
-        v=$(magisk --sqlite "SELECT value FROM settings WHERE key='zygisk'" 2>/dev/null)
-        case "$v" in *1*) return 0 ;; esac
-    fi
-    if [ -d /data/adb/modules/zygisksu ] && [ ! -f /data/adb/modules/zygisksu/disable ]; then
-        return 0
-    fi
     return 1
 }
 
 spoof_pkgs() {
-    local v out=""
-    v=$(cfg_get spoof_pkgs)
-    while [ -n "$v" ]; do
-        case "$v" in
-            *,*) out="$out ${v%%,*}"; v="${v#*,}" ;;
-            *)   out="$out $v"; v="" ;;
-        esac
-    done
-    echo "$out"
+    echo ""
 }
 
-# 由当前模板生成 per-app 配置。属性行加 prop= 前缀，值里允许空格。
+# per-app 已移除：不再生成伴生配置，并清理旧文件
 spoof_app_sync() {
-    local id="$1" full="$2" ln
-    mkdir -p "$CONF_DIR" 2>/dev/null
-    : > "$APP_CONF.tmp" 2>/dev/null || return 1
-    {
-        echo "# 由 fps_unlock.sh 生成，请勿手工编辑"
-        echo "enabled=1"
-        for ln in $(spoof_pkgs); do
-            [ -n "$ln" ] && echo "pkg=$ln"
-        done
-        spoof_gen "$id" "$full" | while IFS= read -r ln; do
-            case "$ln" in
-                ''|'#'*) continue ;;
-                *=*) echo "prop=$ln" ;;
-            esac
-        done
-    } >> "$APP_CONF.tmp" 2>/dev/null
-    mv -f "$APP_CONF.tmp" "$APP_CONF" 2>/dev/null
+    rm -f "$APP_CONF" 2>/dev/null
+    return 0
 }
 
 spoof_app_disable() {
@@ -526,22 +493,14 @@ spoof_on() {
     cfg_set fps_spoof 1 >/dev/null 2>&1
     cfg_set spoof_template "$id" >/dev/null 2>&1
     cfg_set spoof_full "$full" >/dev/null 2>&1
+    # 顺手把旧配置里的 app 模式迁到 global，避免界面一直显示旧的生效范围
+    [ "$(cfg_get spoof_mode)" = "app" ] && cfg_set spoof_mode global >/dev/null 2>&1
     mkdir -p "${STATE_SPOOF%/*}" 2>/dev/null
 
-    if [ "$mode" = "app" ]; then
-        # 仅游戏进程：撤回全局属性段与运行期改动，交给 Zygisk 在进程内改。
-        # 只有确实写过全局段时才逐个 resetprop 还原，纯 app 模式秒完成，
-        # 避免 WebUI 写操作被十几次 resetprop 拖到超时。
-        if spoof_prop_present; then
-            spoof_live_restore
-        fi
-        spoof_drop_prop
-        spoof_app_sync "$id" "$full" || { echo "ERR:appconf"; return 1; }
-    else
-        spoof_write_prop || { echo "ERR:systemprop"; return 1; }
-        spoof_apply_live
-        spoof_app_disable
-    fi
+    # per-app 已移除，统一写整机 system.prop：开机由管理器注入，重启生效
+    spoof_write_prop || { echo "ERR:systemprop"; return 1; }
+    spoof_apply_live
+    spoof_app_disable
     # 记录本次开机的 boot_id：同 id 说明还没重启，属性只写进了下次开机。
     # 放在写入成功之后，避免写失败时仍显示「已写入 · 重启后生效」。
     [ "$same" = 1 ] || cat /proc/sys/kernel/random/boot_id > "$STATE_BOOT" 2>/dev/null
@@ -699,6 +658,20 @@ do_restore() {
     echo "OK:restored:$n"
 }
 
+# 卸载专用：post-fs-data 阶段 SystemServer 还没起来，settings / cmd / am
+# 都会阻塞等待，直接把开机卡在第二屏。这里只做文件级还原，
+# 刷新率这类需要系统服务的动作交给 /data/adb/service.d 在开机后执行。
+do_restore_files() {
+    local n
+    pkill -f "[f]ps_unlock.sh watch" 2>/dev/null
+    n=$(restore_game_ini)
+    spoof_off >/dev/null 2>&1
+    setprop debug.game.video.support "" 2>/dev/null
+    setprop debug.game.video.speed "" 2>/dev/null
+    logf "INFO" "卸载还原：游戏配置回滚 ${n} 个"
+    echo "OK:restored-files:$n"
+}
+
 do_status() {
     local enabled spoof tpl f full tmodel tdev tbrand tlabel risk model brand fp refresh ini_n prop_on active
     local cur_boot saved_boot need_reboot=0 pkgs
@@ -706,12 +679,8 @@ do_status() {
     spoof=$(cfg_get fps_spoof);   [ -n "$spoof" ]   || spoof=0
     tpl=$(cfg_get spoof_template); [ -n "$tpl" ]    || tpl=$(tpl_default)
     full=$(cfg_get spoof_full);   [ -n "$full" ]    || full=0
-    # 旧版配置没有 spoof_pkgs 键：迁移一次默认包名，之后空列表就是真的空
-    pkgs=$(cfg_get spoof_pkgs)
-    if [ -z "$pkgs" ] && ! cfg_has spoof_pkgs; then
-        pkgs="$DEF_PKGS"
-        cfg_set spoof_pkgs "$pkgs" >/dev/null 2>&1
-    fi
+    # per-app 已移除：包名列表不再参与伪装，恒为空
+    pkgs=""
     f=$(tpl_file "$tpl" 2>/dev/null)
     tmodel=""; tdev=""; tbrand=""; tlabel=""; risk=""
     if [ -n "$f" ]; then
@@ -728,14 +697,9 @@ do_status() {
     prop_on=0; spoof_prop_present && prop_on=1
     active=0
     if [ -n "$tmodel" ] && [ "$model" = "$tmodel" ]; then active=1; fi
-    if [ "$(spoof_mode)" = "app" ]; then
-        # per-app 不动全局属性，"生效"看伴生配置是否开着
-        active=0
-        [ "$(cfg_line_val "$APP_CONF" enabled)" = "1" ] && active=1
-    fi
     cur_boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
     saved_boot=$(cat "$STATE_BOOT" 2>/dev/null)
-    if [ "$(spoof_mode)" != "app" ] && [ -n "$cur_boot" ] && [ "$cur_boot" = "$saved_boot" ]; then
+    if [ -n "$cur_boot" ] && [ "$cur_boot" = "$saved_boot" ]; then
         need_reboot=1
     fi
 
@@ -752,10 +716,11 @@ do_status() {
     echo "SPOOF_FULL:${full}"
     echo "SPOOF_NEED_REBOOT:${need_reboot}"
     echo "SPOOF_MODE:$(spoof_mode)"
-    echo "ZYGISK_READY:$(zygisk_ready && echo 1 || echo 0)"
-    echo "ZYGISK_ON:$(zygisk_on && echo 1 || echo 0)"
-    echo "APP_CONF:$([ -f "$APP_CONF" ] && echo 1 || echo 0)"
-    echo "APP_PKGS:${pkgs}"
+    # per-app 已移除：字段保留给旧前端解析，恒为 0 / 空
+    echo "ZYGISK_READY:0"
+    echo "ZYGISK_ON:0"
+    echo "APP_CONF:0"
+    echo "APP_PKGS:"
     echo "SPOOF_RISK:${risk}"
     echo "SPOOF_TARGET_MODEL:${tmodel}"
     echo "SPOOF_TARGET_DEVICE:${tdev}"
@@ -770,19 +735,6 @@ do_status() {
     echo "RESETPROP:$([ -n "$(find_resetprop)" ] && echo 1 || echo 0)"
     echo "ORIG_SNAPSHOT:$([ -s "$ORIG_PROPS" ] && echo 1 || echo 0)"
     echo "TEMPLATE_COUNT:$(tpl_ids | wc -l | tr -d ' ')"
-}
-
-# 包名变更后重建 per-app 配置。放后台执行，保证 add/del 立即回 OK，
-# 不会被十来次 resetprop / 属性写入拖到 WebUI 桥超时。
-spoof_app_replay() {
-    [ "$(cfg_get fps_spoof)" = "1" ] || return 0
-    [ "$(spoof_mode)" = "app" ] || return 0
-    [ -f "$SELF/fps_unlock.sh" ] || return 0
-    local id full
-    id=$(cfg_get spoof_template); [ -n "$id" ] || id=$(tpl_default)
-    full=$(cfg_get spoof_full);   [ -n "$full" ] || full=0
-    ( sh "$SELF/fps_unlock.sh" spoof on "$id" "$full" >/dev/null 2>&1 & )
-    return 0
 }
 
 do_watch() {
@@ -803,63 +755,22 @@ do_watch() {
 case "${1:-}" in
     status)      do_status ;;
     apply)       do_apply ;;
-    restore)     do_restore ;;
+    restore)       do_restore ;;
+    restore-files) do_restore_files ;;
     watch)       do_watch ;;
     templates)   tpl_list ;;
     mode)
+        # per-app 已移除：只保留整机模式
         case "${2:-}" in
-            app|global)
-                if cfg_set spoof_mode "$2"; then
-                    # 切模式后按当前开关重放一次，避免"配置说 app、实际还留着全局段"
-                    if [ "$(cfg_get fps_spoof)" = "1" ]; then
-                        spoof_on "$(cfg_get spoof_template)" "$(cfg_get spoof_full)" >/dev/null 2>&1
-                    fi
-                    echo "OK:mode-$2"
-                else
-                    echo "ERR:write-failed"
-                fi ;;
-            *) echo "ERR:usage mode app|global"; exit 1 ;;
+            global)
+                cfg_set spoof_mode global >/dev/null 2>&1
+                echo "OK:mode-global" ;;
+            app) echo "ERR:per-app-removed" ;;
+            *) echo "ERR:usage mode global"; exit 1 ;;
         esac ;;
     pkgs)
-        _act="${2:-list}"
-        _pkg="${3:-}"
-        _cur=$(cfg_get spoof_pkgs)
-        # 与 status 相同的迁移规则：只在键缺失时带入默认包名
-        if [ -z "$_cur" ] && ! cfg_has spoof_pkgs; then _cur="$DEF_PKGS"; fi
-        case "$_act" in
-            list)
-                for _p in $(spoof_pkgs); do echo "$_p"; done ;;
-            add)
-                case "$_pkg" in
-                    ''|*[!A-Za-z0-9._]*) echo "ERR:bad-pkg"; exit 1 ;;
-                esac
-                case ",$_cur," in
-                    *",$_pkg,"*) echo "OK:exists" ;;
-                    *)
-                        # 空列表时不要拼出前导逗号
-                        if [ -n "$_cur" ]; then _cur="$_cur,$_pkg"; else _cur="$_pkg"; fi
-                        if cfg_set spoof_pkgs "$_cur"; then
-                            spoof_app_replay
-                            echo "OK:added"
-                        else
-                            echo "ERR:write-failed"
-                        fi ;;
-                esac ;;
-            del)
-                [ -n "$_pkg" ] || { echo "ERR:bad-pkg"; exit 1; }
-                _new=""
-                for _p in $(spoof_pkgs); do
-                    [ "$_p" = "$_pkg" ] || _new="$_new,$_p"
-                done
-                _new="${_new#,}"
-                if cfg_set spoof_pkgs "$_new"; then
-                    spoof_app_replay
-                    echo "OK:removed"
-                else
-                    echo "ERR:write-failed"
-                fi ;;
-            *) echo "ERR:usage pkgs list|add|del" ; exit 1 ;;
-        esac ;;
+        # per-app 已移除：包名列表不再参与伪装，保留子命令只为兼容旧 WebUI
+        echo "ERR:per-app-removed" ;;
     spoof)
         case "${2:-}" in
             on)  spoof_on "$3" "$4" ;;

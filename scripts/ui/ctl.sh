@@ -1146,6 +1146,7 @@ do_gamefps() {
             mo=$(sh "$FPS" mode "$m" 2>/dev/null)
             case "$mo" in
                 OK:*) log game INFO "WebUI 伪装范围 -> $m"; echo "$mo" ;;
+                *per-app-removed*) echo "ERR:per-app-removed" ;;
                 *)    echo "ERR:mode $mo" ;;
             esac
             ;;

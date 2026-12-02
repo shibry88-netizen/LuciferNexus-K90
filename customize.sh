@@ -24,6 +24,13 @@ log_info "LuciferNexus 安装开始"
 log_info "ZIP文件: $ZIPFILE"
 log_info "安装路径: $MODPATH"
 
+# v5.7.0 起移除 per-app：删掉旧版本残留的 Zygisk 组件与伴生配置，
+# 否则升级后 Zygisk Next 仍会加载旧 so，继续在进程里留下匿名可执行映射。
+rm -rf /data/adb/modules/LuciferNexus/zygisk 2>/dev/null
+rm -rf /data/adb/modules_update/LuciferNexus/zygisk 2>/dev/null
+rm -rf "$MODPATH/zygisk" 2>/dev/null
+rm -f /data/adb/LuciferNexus/config/spoof_app.conf 2>/dev/null
+
 # K90 专版：安装全程无交互，所有可选项一律采用推荐默认（全量安装 / 继续 / 开启）
 wait_for_volume_key() { echo "1"; return 0; }
 
@@ -1980,7 +1987,6 @@ done
 # 该文件与 dex2oat 调优共用，因此只写 "# >>> spoof >>>" 标记段。
 _SPOOF_CONF="/data/adb/LuciferNexus/config/game_fps.conf"
 _SPOOF_ON=0
-_SPOOF_MODE="global"
 if [ -f "$_SPOOF_CONF" ]; then
     while IFS= read -r _ln || [ -n "$_ln" ]; do
         case "$_ln" in
@@ -1989,12 +1995,10 @@ if [ -f "$_SPOOF_CONF" ]; then
                 _f="${_v%"${_v#?}"}"
                 [ "$_f" = "1" ] && _SPOOF_ON=1
                 ;;
-            spoof_mode=*) _SPOOF_MODE="${_ln#*=}" ;;
         esac
     done < "$_SPOOF_CONF"
 fi
-# per-app 模式不写全局段，交给 Zygisk 在游戏进程内处理
-case "$_SPOOF_MODE" in app*) _SPOOF_ON=0 ;; esac
+# v5.7.0 起移除 per-app：旧配置里的 spoof_mode=app 不再生效，统一按整机处理
 # 先摘掉旧 spoof 段（保留 dex2oat 段）
 if [ -f "$MODPATH/system.prop" ]; then
     _SP_TMP="$MODPATH/system.prop.inst"

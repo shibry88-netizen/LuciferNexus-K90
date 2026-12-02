@@ -638,7 +638,7 @@
   };
 
   FEATURE_META['gamefps'] = {
-    name: '游戏帧率', desc: '整机或仅游戏内伪装机型，解除帧率白名单', tag: '游戏',
+    name: '游戏帧率', desc: '整机伪装机型解锁帧率白名单', tag: '游戏',
     icon: '<path d="M4 16.5V9.8c0-.9.7-1.6 1.6-1.6h2.1c.5 0 1-.2 1.3-.6l1.4-1.6c.4-.4.9-.6 1.4-.6h3.4c.5 0 1 .2 1.4.6l1.4 1.6c.3.4.8.6 1.3.6h2.1c.9 0 1.6.7 1.6 1.6v6.7c0 .9-.7 1.6-1.6 1.6H5.6c-.9 0-1.6-.7-1.6-1.6Z" stroke="currentColor" stroke-width="1.5"/><circle cx="12" cy="13.2" r="3.1" stroke="currentColor" stroke-width="1.5"/><path d="M17.6 10.6h.01" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>'
   };
 
@@ -1338,9 +1338,7 @@
       var active = m.SPOOF_ACTIVE === '1';
       var propOn = m.SPOOF_PROP === '1';
       var needReboot = m.SPOOF_NEED_REBOOT === '1';
-      var mode = m.SPOOF_MODE === 'app' ? 'app' : 'global';
-      var zReady = m.ZYGISK_READY === '1';
-      var zOn = m.ZYGISK_ON === '1';
+      var mode = 'global';
       var modelNow = m.MODEL || '未知';
       var curTpl = m.SPOOF_TPL || '';
       var curFull = m.SPOOF_FULL === '1';
@@ -1421,19 +1419,8 @@
         }
 
         function pkgBox() {
-          if (mode !== 'app') return '';
-          var pkgs = (m.APP_PKGS || '').split(',').filter(function (x) { return !!x; });
-          var chips = pkgs.map(function (p) {
-            return '<span class="freq-chip"><span>' + hesc(p) + '</span>' +
-              '<button data-pkg="' + hesc(p) + '">✕</button></span>';
-          }).join('');
-          var warn = !zReady ? '模块内没有 Zygisk 组件，请重装完整包。'
-            : (!zOn ? '未检测到 Zygisk。per-app 模式需要先在 Magisk / KernelSU 中启用 Zygisk 并重启，否则伪装不会生效。' : '');
-          return '<div class="dcard-sub">生效游戏</div>' +
-            '<div class="freq-apps" id="fps-pkgs">' +
-              (chips || '<span class="freq-empty">还没有添加游戏</span>') + '</div>' +
-            '<button class="mini-add" id="fps-pkg-add">＋ 添加游戏包名</button>' +
-            (warn ? '<div class="dcard-note warn-note">' + warn + '</div>' : '');
+          // per-app 已移除，包名白名单不再参与伪装
+          return '';
         }
 
         function paint() {
@@ -1582,13 +1569,11 @@
           });
         }
 
+        // per-app 已移除：只保留整机模式，这里展示为静态说明而非可切换项
         var modeSeg = '<div class="dcard-sub">生效范围</div>' +
-          '<div class="opt2" id="fps-mode-opt">' +
-            '<button data-mode="global"' + (mode === 'global' ? ' class="is-on"' : '') +
-              '>整机生效<small>重启后全系统</small></button>' +
-            '<button data-mode="app"' + (mode === 'app' ? ' class="is-on"' : '') +
-              '>仅游戏内<small>Zygisk · 即时生效</small></button>' +
-          '</div>' + pkgBox() + '<div id="fps-del-box"></div>';
+          '<div class="dcard-note">整机生效 · 写入 system.prop，重启后全系统生效。' +
+          'per-app 依赖 Zygisk 注入，会在进程内留下匿名可执行映射而被检测，已移除。</div>' +
+          '<div id="fps-del-box"></div>';
 
         var html = heroHtml(meta.icon, '游戏帧率解锁',
             '当前机型：' + modelNow + (active ? (mode === 'app' ? ' · 游戏内伪装' : ' · 伪装中') : '')) +
@@ -1608,13 +1593,13 @@
               '<button data-full="1">完整伪装<small>品牌 / 厂商一起改</small></button>' +
             '</div>' + modeSeg,
             '游戏按机型白名单开放帧率，读的是进程启动那一刻的 Build 字段。' +
-            '整机生效开机注入、需重启；仅游戏内在进程启动时改写，即时生效且其它应用无感。' +
+            '整机生效：开机由管理器注入 system.prop，重启后非游戏应用同样读到伪装机型。' +
             '跨品牌模板会连品牌与厂商一起改，云服务 / 相机 / 支付可能识别为其他机型；' +
             '指纹保持真机不变，关闭伪装即可还原。') +
           cardHtml('操作',
             rowHtml('d-fps-apply-tpl', '应用所选模板',
-              mode === 'app' ? '写入 per-app 配置，下次启动游戏生效' : '写入 system.prop，重启后对游戏生效') +
-            (mode === 'global' ? rowHtml('d-reboot', '重启设备', spoof && needReboot ? '让伪装机型生效' : '重启以应用系统属性') : '') +
+              '写入 system.prop，重启后生效') +
+            rowHtml('d-reboot', '重启设备', spoof && needReboot ? '让伪装机型生效' : '重启以应用系统属性') +
             rowHtml('d-fps-off-tpl', '关闭伪装', '移除伪装配置并还原真机属性') +
             rowHtml('d-fps-apply', '立即应用帧率配置', '锁定刷新率并改写游戏配置') +
             rowHtml('d-fps-restore', '还原帧率配置', '恢复系统刷新率与游戏配置'));
@@ -1622,41 +1607,20 @@
         detailShell(meta, html);
         paint();
 
-        qsa('#fps-mode-opt button').forEach(function (b) {
-          b.onclick = function () { setMode(b.getAttribute('data-mode')); };
-        });
-        qsa('#fps-pkgs .freq-chip button').forEach(function (b) {
-          b.onclick = function () {
-            var p = b.getAttribute('data-pkg');
-            if (!confirm('移除 ' + p + '？')) return;
-            ctl('gamefps pkgs del ' + p, true).then(function (res) {
-              if (/^OK/.test((res.out || '').trim())) {
-                toast('已移除');
-                setTimeout(function () { if (state.detailId === 'gamefps') renderGameFpsDetail(); }, 500);
-              } else toast('移除失败');
-            });
-          };
-        });
-        var pa = $('fps-pkg-add');
-        if (pa) pa.onclick = openPkgForm;
-
         var applyTpl = $('d-fps-apply-tpl');
         if (applyTpl) applyTpl.onclick = function () {
           if (applyTpl.disabled) return;
           var t = tplOf(state.fpsTpl);
           var tip = t && t.risk === 'high' && !state.fpsFull
             ? '当前是跨品牌模板，未开完整伪装时 model 与品牌会不一致，游戏仍可能锁帧。继续？'
-            : (mode === 'app' ? '写入 per-app 伪装？下次启动游戏时生效，无需重启。'
-              : '写入机型伪装？需要重启一次才对游戏生效。');
+            : '写入机型伪装？需要重启一次才对游戏生效。';
           if (!confirm(tip)) return;
           applyTpl.disabled = true;
           ctl('gamefps spoof on ' + state.fpsTpl + ' ' + (state.fpsFull ? '1' : '0'), true).then(function (res) {
             applyTpl.disabled = false;
             var out = (res.out || '').trim();
             if (/^OK/.test(out)) {
-              toast(mode === 'app'
-                ? '已写入，重新打开游戏即生效'
-                : '已写入 ' + (t ? t.label : state.fpsTpl) + '，重启后生效');
+              toast('已写入 ' + (t ? t.label : state.fpsTpl) + '，重启后生效');
               setTimeout(function () { if (state.detailId === 'gamefps') renderGameFpsDetail(); }, 700);
             } else {
               toast('写入失败：' + out.replace(/^ERR:/, '').slice(0, 60));
