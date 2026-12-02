@@ -98,6 +98,16 @@ cfg() {
 # 字符串型配置（原样返回）
 cfg_get() { cfg_line_val "$CONF" "$1"; }
 
+# 配置里是否存在该键（区分「没有这个键」和「键值为空」）
+cfg_has() {
+    local key="$1" line
+    [ -f "$CONF" ] || return 1
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in "$key="*) return 0 ;; esac
+    done < "$CONF"
+    return 1
+}
+
 # 通用写配置：保留其它键，只替换目标键，写完回读校验
 cfg_set() {
     local k="$1" v="$2" f="$CONF" tmp="${CONF}.tmp" ln found=0
@@ -392,7 +402,6 @@ zygisk_on() {
 spoof_pkgs() {
     local v out=""
     v=$(cfg_get spoof_pkgs)
-    [ -n "$v" ] || v="$DEF_PKGS"
     while [ -n "$v" ]; do
         case "$v" in
             *,*) out="$out ${v%%,*}"; v="${v#*,}" ;;
@@ -513,22 +522,28 @@ spoof_on() {
     save_orig_props "$tmp"
     mv -f "$tmp" "$SPOOF_PROP_SRC" 2>/dev/null || { rm -f "$tmp"; echo "ERR:write"; return 1; }
 
+    # 配置先落盘：即使后面的属性写入失败，UI 也不会把用户刚选的模板/开关回退。
+    cfg_set fps_spoof 1 >/dev/null 2>&1
+    cfg_set spoof_template "$id" >/dev/null 2>&1
+    cfg_set spoof_full "$full" >/dev/null 2>&1
+    mkdir -p "${STATE_SPOOF%/*}" 2>/dev/null
+
     if [ "$mode" = "app" ]; then
-        # 仅游戏进程：撤回全局属性段与运行期改动，交给 Zygisk 在进程内改
+        # 仅游戏进程：撤回全局属性段与运行期改动，交给 Zygisk 在进程内改。
+        # 只有确实写过全局段时才逐个 resetprop 还原，纯 app 模式秒完成，
+        # 避免 WebUI 写操作被十几次 resetprop 拖到超时。
+        if spoof_prop_present; then
+            spoof_live_restore
+        fi
         spoof_drop_prop
-        spoof_live_restore
-        spoof_app_sync "$id" "$full"
+        spoof_app_sync "$id" "$full" || { echo "ERR:appconf"; return 1; }
     else
         spoof_write_prop || { echo "ERR:systemprop"; return 1; }
         spoof_apply_live
         spoof_app_disable
     fi
-
-    cfg_set fps_spoof 1 >/dev/null 2>&1
-    cfg_set spoof_template "$id" >/dev/null 2>&1
-    cfg_set spoof_full "$full" >/dev/null 2>&1
-    mkdir -p "${STATE_SPOOF%/*}" 2>/dev/null
-    # 记录本次开机的 boot_id：同 id 说明还没重启，属性只写进了下次开机
+    # 记录本次开机的 boot_id：同 id 说明还没重启，属性只写进了下次开机。
+    # 放在写入成功之后，避免写失败时仍显示「已写入 · 重启后生效」。
     [ "$same" = 1 ] || cat /proc/sys/kernel/random/boot_id > "$STATE_BOOT" 2>/dev/null
     touch "$STATE_SPOOF" 2>/dev/null
     logf "INFO" "机型伪装已开启: $id (full=$full mode=$mode)"
@@ -554,7 +569,9 @@ find_game_ini() {
     local pkg="$1"
     local base="/sdcard/Android/data/$pkg/files"
     [ -d "$base" ] || return 0
-    find "$base" -name "UserCustom.ini" -o -name "UserSettings.ini" 2>/dev/null
+    # 限深：配置只会在 .../Saved/Config/Android/ 下（8 层内），
+    # 不限深时游戏资源目录会把 find 拖到十几秒，WebUI 的 status 跟着超时。
+    find "$base" -maxdepth 9 \( -name "UserCustom.ini" -o -name "UserSettings.ini" \) 2>/dev/null
 }
 
 ini_to_utf8() {
@@ -608,7 +625,11 @@ apply_game_ini() {
     for f in $(find_game_ini "$PKG_MAIN"); do
         mkdir -p "$BACKUP_DIR" 2>/dev/null
         local bkp="$BACKUP_DIR/$(echo "$f" | tr '/' '_').bak"
-        [ -f "$bkp" ] || cp -f "$f" "$bkp" 2>/dev/null
+        if [ ! -f "$bkp" ]; then
+            cp -f "$f" "$bkp" 2>/dev/null
+            # 记下原始路径，关闭时才回得去（文件名里的下划线无法无损反解）
+            printf '%s' "$f" > "${bkp}.path" 2>/dev/null
+        fi
         local out="${f}.nexus_tmp"
         patch_ini "$f" "$out" 2>/dev/null
         utf8_to_ini "$f" "$out" 2>/dev/null
@@ -616,6 +637,34 @@ apply_game_ini() {
         n=$((n + 1))
     done
     [ "$n" -gt 0 ] && logf "OK" "已改写游戏帧率配置 $n 个文件" || logf "INFO" "未找到游戏配置文件（游戏未安装或未首次启动）"
+    echo "$n"
+}
+
+# 关闭时把游戏配置文件还原。只清属性不改 ini，游戏里依旧跑在 120 帧，
+# 用户看到的就是「开关关了但没关掉」。
+restore_game_ini() {
+    local bkp name orig n=0 c s o
+    [ -d "$BACKUP_DIR" ] || { echo 0; return 0; }
+    for bkp in "$BACKUP_DIR"/*.bak; do
+        [ -f "$bkp" ] || continue
+        orig=""
+        [ -f "${bkp}.path" ] && orig=$(cat "${bkp}.path" 2>/dev/null)
+        if [ -z "$orig" ]; then
+            # 旧备份没有 sidecar：把文件名里的 _ 还原成 /（纯 shell，不依赖 tr）
+            name="${bkp##*/}"; name="${name%.bak}"; name="${name#_}"
+            s="$name"; o=""
+            while [ -n "$s" ]; do
+                c="${s%${s#?}}"; s="${s#?}"
+                [ "$c" = "_" ] && c="/"
+                o="$o$c"
+            done
+            orig="/$o"
+        fi
+        if [ -n "$orig" ] && [ -f "$orig" ]; then
+            cp -f "$bkp" "$orig" 2>/dev/null && n=$((n + 1))
+        fi
+        rm -f "$bkp" "${bkp}.path" 2>/dev/null
+    done
     echo "$n"
 }
 
@@ -633,21 +682,36 @@ do_apply() {
 }
 
 do_restore() {
+    # 先停守护，否则它可能在还原完成后再把伪装重放回来
+    pkill -f "[f]ps_unlock.sh watch" 2>/dev/null
     spoof_off >/dev/null 2>&1
-    # 刷新率交还给系统自适应；上限保留 120，避免高刷屏被锁 60
-    settings put system min_refresh_rate 60.0 2>/dev/null
-    settings put system peak_refresh_rate 120.0 2>/dev/null
-    logf "INFO" "帧率解锁已还原"
-    echo "OK:restored"
+    # 撤销运行期注入的调试属性
+    setprop debug.game.video.support "" 2>/dev/null
+    setprop debug.game.video.speed "" 2>/dev/null
+    # 回滚游戏配置文件：这是「关了还在高帧率」的主因
+    local n
+    n=$(restore_game_ini)
+    # 刷新率交还系统自适应：删掉覆盖项，而不是硬写 60/120（144Hz 屏会被压到 120）
+    settings delete system min_refresh_rate >/dev/null 2>&1
+    settings delete system peak_refresh_rate >/dev/null 2>&1
+    settings delete secure miui_refresh_rate >/dev/null 2>&1
+    logf "INFO" "帧率解锁已还原（游戏配置回滚 ${n} 个）"
+    echo "OK:restored:$n"
 }
 
 do_status() {
     local enabled spoof tpl f full tmodel tdev tbrand tlabel risk model brand fp refresh ini_n prop_on active
-    local cur_boot saved_boot need_reboot=0
+    local cur_boot saved_boot need_reboot=0 pkgs
     enabled=$(cfg_get fps_unlock); [ -n "$enabled" ] || enabled=1
     spoof=$(cfg_get fps_spoof);   [ -n "$spoof" ]   || spoof=0
     tpl=$(cfg_get spoof_template); [ -n "$tpl" ]    || tpl=$(tpl_default)
     full=$(cfg_get spoof_full);   [ -n "$full" ]    || full=0
+    # 旧版配置没有 spoof_pkgs 键：迁移一次默认包名，之后空列表就是真的空
+    pkgs=$(cfg_get spoof_pkgs)
+    if [ -z "$pkgs" ] && ! cfg_has spoof_pkgs; then
+        pkgs="$DEF_PKGS"
+        cfg_set spoof_pkgs "$pkgs" >/dev/null 2>&1
+    fi
     f=$(tpl_file "$tpl" 2>/dev/null)
     tmodel=""; tdev=""; tbrand=""; tlabel=""; risk=""
     if [ -n "$f" ]; then
@@ -691,7 +755,7 @@ do_status() {
     echo "ZYGISK_READY:$(zygisk_ready && echo 1 || echo 0)"
     echo "ZYGISK_ON:$(zygisk_on && echo 1 || echo 0)"
     echo "APP_CONF:$([ -f "$APP_CONF" ] && echo 1 || echo 0)"
-    echo "APP_PKGS:$(cfg_get spoof_pkgs)"
+    echo "APP_PKGS:${pkgs}"
     echo "SPOOF_RISK:${risk}"
     echo "SPOOF_TARGET_MODEL:${tmodel}"
     echo "SPOOF_TARGET_DEVICE:${tdev}"
@@ -706,6 +770,19 @@ do_status() {
     echo "RESETPROP:$([ -n "$(find_resetprop)" ] && echo 1 || echo 0)"
     echo "ORIG_SNAPSHOT:$([ -s "$ORIG_PROPS" ] && echo 1 || echo 0)"
     echo "TEMPLATE_COUNT:$(tpl_ids | wc -l | tr -d ' ')"
+}
+
+# 包名变更后重建 per-app 配置。放后台执行，保证 add/del 立即回 OK，
+# 不会被十来次 resetprop / 属性写入拖到 WebUI 桥超时。
+spoof_app_replay() {
+    [ "$(cfg_get fps_spoof)" = "1" ] || return 0
+    [ "$(spoof_mode)" = "app" ] || return 0
+    [ -f "$SELF/fps_unlock.sh" ] || return 0
+    local id full
+    id=$(cfg_get spoof_template); [ -n "$id" ] || id=$(tpl_default)
+    full=$(cfg_get spoof_full);   [ -n "$full" ] || full=0
+    ( sh "$SELF/fps_unlock.sh" spoof on "$id" "$full" >/dev/null 2>&1 & )
+    return 0
 }
 
 do_watch() {
@@ -746,31 +823,37 @@ case "${1:-}" in
     pkgs)
         _act="${2:-list}"
         _pkg="${3:-}"
-        _cur=$(cfg_get spoof_pkgs); [ -n "$_cur" ] || _cur="$DEF_PKGS"
+        _cur=$(cfg_get spoof_pkgs)
+        # 与 status 相同的迁移规则：只在键缺失时带入默认包名
+        if [ -z "$_cur" ] && ! cfg_has spoof_pkgs; then _cur="$DEF_PKGS"; fi
         case "$_act" in
             list)
                 for _p in $(spoof_pkgs); do echo "$_p"; done ;;
             add)
+                case "$_pkg" in
+                    ''|*[!A-Za-z0-9._]*) echo "ERR:bad-pkg"; exit 1 ;;
+                esac
                 case ",$_cur," in
                     *",$_pkg,"*) echo "OK:exists" ;;
                     *)
-                        if cfg_set spoof_pkgs "$_cur,$_pkg"; then
-                            [ "$(cfg_get fps_spoof)" = "1" ] && [ "$(spoof_mode)" = "app" ] &&
-                                spoof_on "$(cfg_get spoof_template)" "$(cfg_get spoof_full)" >/dev/null 2>&1
+                        # 空列表时不要拼出前导逗号
+                        if [ -n "$_cur" ]; then _cur="$_cur,$_pkg"; else _cur="$_pkg"; fi
+                        if cfg_set spoof_pkgs "$_cur"; then
+                            spoof_app_replay
                             echo "OK:added"
                         else
                             echo "ERR:write-failed"
                         fi ;;
                 esac ;;
             del)
+                [ -n "$_pkg" ] || { echo "ERR:bad-pkg"; exit 1; }
                 _new=""
                 for _p in $(spoof_pkgs); do
                     [ "$_p" = "$_pkg" ] || _new="$_new,$_p"
                 done
                 _new="${_new#,}"
                 if cfg_set spoof_pkgs "$_new"; then
-                    [ "$(cfg_get fps_spoof)" = "1" ] && [ "$(spoof_mode)" = "app" ] &&
-                        spoof_on "$(cfg_get spoof_template)" "$(cfg_get spoof_full)" >/dev/null 2>&1
+                    spoof_app_replay
                     echo "OK:removed"
                 else
                     echo "ERR:write-failed"
@@ -783,6 +866,25 @@ case "${1:-}" in
             off) spoof_off ;;
             *)   echo "ERR:usage spoof on <id> [full] | spoof off"; exit 1 ;;
         esac ;;
+    full)
+        # 单独保存「完整伪装」开关：UI 点一下就要记住，不必等「应用所选模板」
+        _fv="${2:-}"
+        case "$_fv" in
+            0|1) ;;
+            *) echo "ERR:usage gamefps full 0|1"; exit 1 ;;
+        esac
+        if cfg_set spoof_full "$_fv"; then
+            if [ "$(cfg_get fps_spoof)" = "1" ]; then
+                _rep=$(spoof_on "$(cfg_get spoof_template)" "$_fv" 2>&1)
+                case "$_rep" in
+                    OK:*) ;;
+                    *) logf "WARN" "完整伪装重放失败: $_rep" ;;
+                esac
+            fi
+            echo "OK:full-$_fv"
+        else
+            echo "ERR:write-failed"
+        fi ;;
     spoof-on)    spoof_on "$2" "$3" ;;
     spoof-off)   spoof_off ;;
     tpl-save)    shift; tpl_save "$@" ;;
@@ -799,5 +901,5 @@ case "${1:-}" in
         pkill -f "[f]ps_unlock.sh watch" 2>/dev/null
         nohup sh "$0" watch >/dev/null 2>&1 &
         echo "OK:watch-started" ;;
-    *) echo "ERR:usage status|apply|restore|watch|templates|spoof|mode|pkgs|tpl-save|tpl-del|set|confpath|start-watch" ; exit 1 ;;
+    *) echo "ERR:usage status|apply|restore|watch|templates|spoof|full|mode|pkgs|tpl-save|tpl-del|set|confpath|start-watch" ; exit 1 ;;
 esac

@@ -114,22 +114,28 @@
   }
 
   function pump() {
-    while (_running < _MAX_CONC && _queue.length) {
-      var task = _queue.shift();
-      _running++;
-      (function (t) {
-        rawExec(t.cmd).then(function (res) {
-          _running--;
-          t.resolve(res);
-          pump();
-        });
-      })(task);
+    // 写操作（urgent）走独立通道：详情页的 status 要遍历游戏目录，慢的时候
+    // 会占满普通槽位，保存/切换命令就会排队到 12s 超时，看起来像「点了没反应」。
+    var task = null, i;
+    for (i = 0; i < _queue.length; i++) {
+      if (_queue[i].urgent) { task = _queue.splice(i, 1)[0]; break; }
     }
+    if (!task) {
+      if (_running >= _MAX_CONC || !_queue.length) return;
+      task = _queue.shift();
+    }
+    _running++;
+    rawExec(task.cmd).then(function (res) {
+      _running--;
+      task.resolve(res);
+      pump();
+    });
+    pump();
   }
 
   function exec(cmd, urgent) {
     return new Promise(function (resolve) {
-      var task = { cmd: cmd, resolve: resolve };
+      var task = { cmd: cmd, resolve: resolve, urgent: !!urgent };
       if (urgent) _queue.unshift(task); else _queue.push(task);
       pump();
     });
@@ -1204,11 +1210,15 @@
 
   // 中文字段走 base64 传给 shell，避开空格与引号被 sh -c 拆开
   function b64enc(x) {
+    x = x || '';
     try {
-      var bytes = new TextEncoder().encode(x || '');
-      var bin = '';
-      for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-      return btoa(bin);
+      if (window.TextEncoder) {
+        var bytes = new TextEncoder().encode(x);
+        var bin = '';
+        for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+        return btoa(bin);
+      }
+      return btoa(unescape(encodeURIComponent(x)));
     } catch (e) { return ''; }
   }
 
@@ -1266,7 +1276,9 @@
       });
     });
 
-    mask.querySelector('.sheet-ok').onclick = function () {
+    var okBtn = mask.querySelector('.sheet-ok');
+    function submit() {
+      if (okBtn.disabled) return;
       var vals = {};
       qsa('input[data-key]', mask).forEach(function (i) {
         vals[i.getAttribute('data-key')] = i.value.trim();
@@ -1283,8 +1295,19 @@
           return;
         }
       }
+      // 防连点：提交后短暂锁住，避免同一条命令重复入队
+      okBtn.disabled = true;
+      setTimeout(function () { okBtn.disabled = false; }, 1200);
       onSubmit(vals, close);
-    };
+    }
+    okBtn.onclick = submit;
+
+    // 软键盘弹出时按钮可能被挡住/首击只收键盘，回车也能直接提交
+    qsa('input[data-key]', mask).forEach(function (inp) {
+      inp.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter' || e.keyCode === 13) { e.preventDefault(); submit(); }
+      });
+    });
 
     var first = mask.querySelector('input');
     if (first) setTimeout(function () { first.focus(); }, 280);
@@ -1349,8 +1372,14 @@
         if (state.fpsTpl) tpls.forEach(function (t) { if (t.id === state.fpsTpl) pick = t; });
         if (!pick) tpls.forEach(function (t) { if (t.id === curTpl) pick = t; });
         if (!pick) pick = tpls[0];
-        state.fpsTpl = pick.id;
-        state.fpsFull = spoof && pick.id === curTpl ? curFull : pick.full;
+        if (state.fpsTpl !== pick.id) {
+          // 换模板：同一模板沿用已保存的开关，否则用模板建议值
+          state.fpsTpl = pick.id;
+          state.fpsFull = pick.id === curTpl ? curFull : pick.full;
+        } else if (pick.id === curTpl) {
+          // 同一模板重渲染：以已落盘的配置为准，别把用户刚点的开关覆盖掉
+          state.fpsFull = curFull;
+        }
 
         function tplOf(id) {
           var t = null;
@@ -1417,8 +1446,19 @@
             qsa('button', fo).forEach(function (b) {
               b.classList.toggle('is-on', b.getAttribute('data-full') === (state.fpsFull ? '1' : '0'));
               b.onclick = function () {
-                state.fpsFull = b.getAttribute('data-full') === '1';
+                var want = b.getAttribute('data-full') === '1';
+                if (want === !!state.fpsFull) return;
+                var prev = state.fpsFull;
+                state.fpsFull = want;
                 paint();
+                // 选中的就是已保存模板时立刻落盘；换模板预览不污染已保存配置
+                if (state.fpsTpl !== curTpl) return;
+                ctl('gamefps full ' + (want ? '1' : '0'), true).then(function (res) {
+                  if (/^OK/.test((res.out || '').trim())) return;
+                  state.fpsFull = prev;
+                  paint();
+                  toast('保存失败，请查看日志');
+                });
               };
             });
           }
@@ -1493,7 +1533,8 @@
                 state.fpsTpl = id;
                 setTimeout(function () { if (state.detailId === 'gamefps') renderGameFpsDetail(); }, 500);
               } else {
-                toast('保存失败：' + out.replace(/^ERR:/, '').slice(0, 50));
+                var why = out.replace(/^ERR:/, '').split('\n')[0];
+                toast('保存失败：' + (why.slice(0, 40) || ('code ' + res.code)));
               }
             });
           });
@@ -1505,15 +1546,20 @@
           ], '包名可在应用信息里查看。系统会自动覆盖该应用的子进程（包名:remote）。',
           function (v, close) {
             var p = (v.pkg || '').replace(/\s/g, '');
-            if (p.indexOf('.') < 0) { toast('包名格式不对'); return; }
+            if (!/^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+$/.test(p)) {
+              toast('包名格式不对，应为 com.xxx.yyy');
+              return;
+            }
+            // 先收起表单：后面的写入哪怕慢，也不会让用户觉得「点了没反应」
+            close();
             ctl('gamefps pkgs add ' + p, true).then(function (res) {
               var out = (res.out || '').trim();
               if (/^OK/.test(out)) {
-                close();
-                toast('已添加');
-                setTimeout(function () { if (state.detailId === 'gamefps') renderGameFpsDetail(); }, 500);
+                toast(out.indexOf('OK:exists') === 0 ? '这个包名已经在列表里' : '已添加 ' + p);
+                setTimeout(function () { if (state.detailId === 'gamefps') renderGameFpsDetail(); }, 400);
               } else {
-                toast('添加失败');
+                var why = out.replace(/^ERR:/, '').split('\n')[0];
+                toast('添加失败：' + (why || ('code ' + res.code)));
               }
             });
           });
@@ -1772,10 +1818,22 @@
       inp.disabled = true;
       ctl('gamefps ' + (enable ? 'on' : 'off'), true).then(function (r) {
         inp.disabled = false;
-        var ok = /^OK/.test((r.out || '').trim());
+        var out = (r.out || '').trim();
+        var ok = /^OK/.test(out);
         if (item) item.classList.toggle('is-off', !enable);
-        toast(ok ? (meta.name + (enable ? ' 已启用' : ' 已停用')) : '操作失败');
-        if (state.features) state.features[id] = enable ? 'enabled' : 'disabled';
+        toast(ok ? (meta.name + (enable ? ' 已启用' : ' 已停用'))
+                 : ('操作失败' + (out ? '：' + out.replace(/^ERR:/, '').slice(0, 40) : '')));
+        if (ok && state.features) state.features[id] = enable ? 'enabled' : 'disabled';
+        // 失败必须回滚开关，否则界面看着已关、刷新后又变回开启，表现就是"关不掉"
+        if (!ok) {
+          inp.checked = !enable;
+          if (item) item.classList.toggle('is-off', enable);
+        }
+      }, function () {
+        inp.disabled = false;
+        inp.checked = !enable;
+        if (item) item.classList.toggle('is-off', enable);
+        toast('操作超时，请重试');
       });
       return;
     }

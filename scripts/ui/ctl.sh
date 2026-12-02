@@ -772,17 +772,31 @@ do_feat_list() {
         st=$(feature_state_of "$id")
         echo "${id}=${st}"
     done
-    # 游戏帧率解锁独立于 feature_state，从自身配置读取
-    local fps="$MODDIR/scripts/game/fps_config.conf"
-    local fv=1
-    [ -f "$fps" ] && fv=$(grep '^fps_unlock=' "$fps" 2>/dev/null | cut -d'=' -f2)
-    [ -z "$fv" ] && fv=1
+    # 游戏帧率解锁独立于 feature_state，从自身配置读取。
+    # 注意：实际生效的是外置的 $CONF_DIR/game_fps.conf，模块目录里的
+    # fps_config.conf 只是出厂模板，永远不会被开关改写。读错文件会让首页
+    # 开关永远显示「已启用」——这正是「关不掉」的原因。
+    local fps="$CONF_DIR/game_fps.conf"
+    [ -f "$fps" ] || fps="$MODDIR/scripts/game/fps_config.conf"
+    local fv=1 _line
+    if [ -f "$fps" ]; then
+        while IFS= read -r _line || [ -n "$_line" ]; do
+            _line="${_line%$(printf '\r')}"
+            case "$_line" in fps_unlock=*) fv="${_line#fps_unlock=}" ;; esac
+        done < "$fps"
+    fi
+    [ -n "$fv" ] || fv=1
     [ "$fv" = "1" ] && echo "gamefps=enabled" || echo "gamefps=disabled"
-    # 游戏定频同样独立配置
+    # 游戏定频同样独立配置（同上：统一读外置目录）
     local fc="$CONF_DIR/game_freq.conf"
     local gv=0
-    [ -f "$fc" ] && gv=$(grep '^enabled=' "$fc" 2>/dev/null | cut -d'=' -f2)
-    [ -z "$gv" ] && gv=0
+    if [ -f "$fc" ]; then
+        while IFS= read -r _line || [ -n "$_line" ]; do
+            _line="${_line%$(printf '\r')}"
+            case "$_line" in enabled=*) gv="${_line#enabled=}" ;; esac
+        done < "$fc"
+    fi
+    [ -n "$gv" ] || gv=0
     [ "$gv" = "1" ] && echo "gamefreq=enabled" || echo "gamefreq=disabled"
     # 云控治理：独立配置，默认关闭
     local cc="$CONF_DIR/cloud.conf"
@@ -1137,7 +1151,16 @@ do_gamefps() {
             ;;
         pkgs)
             shift 2
-            sh "$FPS" pkgs "$@" 2>/dev/null
+            # 保留 stderr：写入失败时把真实原因带回 WebUI，而不是只显示"添加失败"
+            sh "$FPS" pkgs "$@" 2>&1
+            ;;
+        full)
+            local fo
+            fo=$(sh "$FPS" full "${3:-}" 2>&1)
+            case "$fo" in
+                OK:*) log game INFO "WebUI 完整伪装 -> ${3:-}"; echo "$fo" ;;
+                *)    echo "ERR:full $fo" ;;
+            esac
             ;;
         tpl-save)
             local ts
@@ -1157,7 +1180,7 @@ do_gamefps() {
             esac
             ;;
         *)
-            echo "ERR:usage gamefps get|on|off|templates|spoof|mode|pkgs|tpl-save|tpl-del|apply"
+            echo "ERR:usage gamefps get|on|off|templates|spoof|full|mode|pkgs|tpl-save|tpl-del|apply"
             ;;
     esac
 }
