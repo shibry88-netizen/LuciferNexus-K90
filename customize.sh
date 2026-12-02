@@ -1957,6 +1957,14 @@ else
     ui_print "  >> 跳过 WebUI"
 fi
 
+# 静态资源带上本次安装的 versionCode：升级后 WebView 会重新拉取，
+# 不会继续用缓存里的旧 app.js 导致界面与模块版本不一致。
+if [ -f "$MODPATH/webroot/index.html" ]; then
+    _BV=$(grep '^versionCode=' "$MODPATH/module.prop" 2>/dev/null | cut -d= -f2)
+    case "$_BV" in ''|*[!0-9]*) _BV="0" ;; esac
+    sed -i "s/__BUILD__/$_BV/g" "$MODPATH/webroot/index.html" 2>/dev/null
+fi
+
 ui_print ""
 
 ui_print "  [OK] 平台数据已精简：仅保留骁龙 8 Elite (SM8750)"

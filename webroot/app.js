@@ -15,6 +15,18 @@
   function qsa(sel, root) { return Array.prototype.slice.call((root || document).querySelectorAll(sel)); }
   function setText(el, v) { if (el && v !== undefined && v !== null) el.textContent = v; }
 
+  // ro.soc.model 返回型号串，展示时换成人能读的平台名；未收录的原样显示
+  function socName(s) {
+    if (!s) return '';
+    var k = String(s).toUpperCase();
+    if (k.indexOf('SM8750') === 0) return '骁龙 8 Elite';
+    if (k.indexOf('SM8650') === 0) return '骁龙 8 Gen 3';
+    if (k.indexOf('SM8550') === 0) return '骁龙 8 Gen 2';
+    if (k.indexOf('SM8475') === 0) return '骁龙 8+ Gen 1';
+    if (k.indexOf('SM8450') === 0) return '骁龙 8 Gen 1';
+    return s;
+  }
+
   var toastTimer = null;
   function toast(msg) {
     var t = $('toast');
@@ -346,8 +358,11 @@
       setText($('i-soc'), m.SOC || '--');
       setText($('i-arch'), m.ABI || '--');
       setText($('i-cores'), coreCount(m.PRESENT) || '--');
-      setText($('brand-sub'), (m.SOC ? m.SOC + ' · ' : '') + '调度核心');
+      setText($('brand-sub'), (m.SOC ? socName(m.SOC) + ' · ' : '') + '调度核心');
       setText($('about-device'), dev);
+      // 版本取自 module.prop，升级后自动跟随，不再写死
+      var mver = m.MODULE_VERSION ? 'v' + m.MODULE_VERSION : 'v--';
+      setText($('about-ver'), m.SOC ? mver + ' · ' + socName(m.SOC) : mver);
 
       renderCpu(m);
     }, function () {

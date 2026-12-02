@@ -173,6 +173,12 @@ do_status() {
     echo "ABI:$(getprop ro.product.cpu.abilist 2>/dev/null | cut -d, -f1)"
     echo "PRESENT:$(cat /sys/devices/system/cpu/present 2>/dev/null)"
     echo "CONF:${CONFIG_FILE##*/}"
+    # 版本一律从 module.prop 现读，避免前端写死后与模块版本脱节
+    local _v _c
+    _v=$(grep '^version=' "$MODDIR/module.prop" 2>/dev/null | cut -d= -f2)
+    _c=$(grep '^versionCode=' "$MODDIR/module.prop" 2>/dev/null | cut -d= -f2)
+    echo "MODULE_VERSION:${_v#v}"
+    echo "MODULE_CODE:${_c}"
 
     # 每核频率：0:当前:最大
     local d idx cur mx
