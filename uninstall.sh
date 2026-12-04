@@ -29,6 +29,16 @@ run_to() {
     fi
 }
 
+# 同 run_to，但把真实退出码交出来。用于"还原成功才删备份"这类必须知道成败的场景。
+run_to_rc() {
+    _secs="$1"; shift
+    if command -v timeout >/dev/null 2>&1; then
+        timeout "$_secs" "$@" >/dev/null 2>&1
+    else
+        "$@" >/dev/null 2>&1
+    fi
+}
+
 # ===================== 停止常驻进程 =====================
 # kill 不依赖系统服务，可以安全执行
 pkill -f "nexus-core" 2>/dev/null || true
@@ -37,7 +47,6 @@ pkill -f "mvt_thermal" 2>/dev/null || true
 pkill -f "mvt_power_logger" 2>/dev/null || true
 pkill -f "nexus-cache" 2>/dev/null || true
 pkill -f "game_on" 2>/dev/null || true
-pkill -f "battery_unlock" 2>/dev/null || true
 pkill -f "[f]ps_unlock.sh watch" 2>/dev/null || true
 pkill -f "[f]req_watch.sh start" 2>/dev/null || true
 
@@ -63,7 +72,6 @@ rm -f "$MODDIR/scripts/scene/.active_scene_config" 2>/dev/null || true
 rm -f "$MODDIR/scripts/scene/scene_mode.conf" 2>/dev/null || true
 rm -f "$MODDIR/scripts/takeover_love_scene.conf" 2>/dev/null || true
 rm -f "$MODDIR/scripts/game/game_speed_state" 2>/dev/null || true
-rm -f "$MODDIR/scripts/battery/battery_unlock_state" 2>/dev/null || true
 rm -f "$MODDIR/scripts/cache_config.conf" 2>/dev/null || true
 
 # ===================== 恢复 Scene 配置 =====================
@@ -92,12 +100,49 @@ if [ -d "$SCENE_BACKUP" ] && [ -d "$SCENE_TARGET" ]; then
     echo "  已恢复 Scene 配置: $restored_count 个文件"
 fi
 
+# ===================== 关闭电池解容 =====================
+# 解容靠「模块目录下的空文件覆盖」阻断 BAA；模块被删后覆盖自然消失，
+# 但 BAA 的学习数据需要从备份还原，否则它要重新学习几轮才恢复原有策略。
+#
+# 超时给 12 秒（原 8 秒）：解 tar 到 /data 再 restorecon -R，FBE 分区上 8 秒偏紧；
+# 但时间不是关键——关键是超时后会被判为失败、备份保留，不会出现"没还原却删了备份"。
+#
+# 判定原则：备份里有待还原的工件 = 还没还原，绝不允许删。
+# 反例（v5.9.2 审查抓到的）：脚本缺失但 baa.tar 还在时，若默认"无需还原"，
+# 会直接把学习数据删掉——用户手动删过脚本、或安装不完整都会踩到。
+BAA_OK=1
+[ -f /data/adb/LuciferNexus/backup/baa/baa.tar ] && BAA_OK=0
+if [ -f "$MODDIR/scripts/battery/baa_disable.sh" ]; then
+    echo "正在关闭电池解容..."
+    run_to_rc 12 sh "$MODDIR/scripts/battery/baa_disable.sh" off
+    if [ $? -eq 0 ]; then
+        BAA_OK=1
+        echo "  已移除 BAA 覆盖文件并还原学习数据"
+    else
+        BAA_OK=0
+        echo "  [!] 解容还原未完成（超时或失败），学习数据备份保留"
+    fi
+fi
+[ "$BAA_OK" = "1" ] && rm -rf /data/adb/LuciferNexus/backup/baa 2>/dev/null
+
 # ===================== 还原系统参数 =====================
-# ctl.sh restore 只写 sysfs（governor / 频率）与温控配置文件，不碰系统服务
-if [ -f "$MODDIR/scripts/ui/ctl.sh" ]; then
-    echo "正在还原系统参数..."
-    run_to 8 sh "$MODDIR/scripts/ui/ctl.sh" restore
-    echo "  已还原 CPU/GPU 调度参数"
+# ctl.sh restore 只写 sysfs（governor / 频率）与温控配置文件，不碰系统服务。
+# 只有确实存在待还原工件时才调脚本：否则 ctl.sh 会因"没有可用的原始快照"
+# 返回 1，导致这里误判为失败、白白保留一份空备份并提示用户。
+RESTORE_OK=1
+if [ -f /data/adb/LuciferNexus/backup/thermal-normal.conf.orig ] ||
+   [ -s /data/adb/LuciferNexus/backup/orig_snapshot.conf ]; then
+    RESTORE_OK=0
+    if [ -f "$MODDIR/scripts/ui/ctl.sh" ]; then
+        echo "正在还原系统参数..."
+        run_to_rc 12 sh "$MODDIR/scripts/ui/ctl.sh" restore
+        if [ $? -eq 0 ]; then
+            RESTORE_OK=1
+            echo "  已还原 CPU/GPU 调度参数与温控配置"
+        else
+            echo "  [!] 系统参数还原未完成（超时或失败），原始快照保留"
+        fi
+    fi
 fi
 
 # ===================== 清理 dex2oat 编译状态 =====================
@@ -119,15 +164,23 @@ echo "  已恢复云控拉取（Joyose 重启交由开机后处理）"
 
 # ===================== 还原游戏帧率解锁 =====================
 # restore-files：只回滚游戏 ini、摘属性段，不做 settings（会阻塞）
+# 这两处失败不会伤数据（重启后 sysfs/属性自然复位），所以只改措辞不拦流程，
+# 避免像上面那样"没成功也说已还原"。
 if [ -f "$MODDIR/scripts/game/fps_unlock.sh" ]; then
-    run_to 10 sh "$MODDIR/scripts/game/fps_unlock.sh" restore-files
-    echo "  已还原游戏帧率设置与机型属性"
+    if run_to_rc 10 sh "$MODDIR/scripts/game/fps_unlock.sh" restore-files; then
+        echo "  已还原游戏帧率设置与机型属性"
+    else
+        echo "  [!] 游戏帧率设置还原未完成（不影响数据，重启后属性自动复位）"
+    fi
 fi
 
 # ===================== 还原 CPU / GPU 定频 =====================
 if [ -f "$MODDIR/scripts/freq/freq_ctl.sh" ]; then
-    run_to 5 sh "$MODDIR/scripts/freq/freq_ctl.sh" restore
-    echo "  已还原 CPU/GPU 频率边界"
+    if run_to_rc 5 sh "$MODDIR/scripts/freq/freq_ctl.sh" restore; then
+        echo "  已还原 CPU/GPU 频率边界"
+    else
+        echo "  [!] 频率边界还原未完成（不影响数据，重启后自动复位）"
+    fi
 fi
 # 移除伪装段：不能让机型伪装在卸载后继续生效
 rm -f "$MODDIR/system.prop" 2>/dev/null || true
@@ -165,7 +218,14 @@ fi
 # ===================== 用户配置 =====================
 # 外置配置默认保留，重装后可直接复用；只清掉已失效的原始快照
 DATA_DIR="/data/adb/LuciferNexus"
-rm -rf "$DATA_DIR/backup" 2>/dev/null || true
+# 只有「系统参数还原」和「解容还原」都确认成功，才丢弃原始快照。
+# 任一失败则保留——此时模块已被卸载，这份备份是用户最后的还原依据。
+if [ "$RESTORE_OK" = "1" ] && [ "$BAA_OK" = "1" ]; then
+    rm -rf "$DATA_DIR/backup" 2>/dev/null || true
+else
+    echo "  [!] 备份已保留: $DATA_DIR/backup"
+    echo "      还原未全部成功，请勿删除该目录，需要时从此处手动取回。"
+fi
 # per-app 已移除，清掉旧版残留的伴生配置，避免残留文件被误读
 rm -f "$DATA_DIR/config/spoof_app.conf" 2>/dev/null || true
 if [ -d "$DATA_DIR/config" ]; then

@@ -1551,3 +1551,155 @@ h1, h2, p { margin: 0; }
   line-height: 1.55;
   color: var(--text-3);
 }
+
+/* ══════════════════════════════════════════════════════════════
+   v5.8 新增：开屏 / 危险确认 / 电池页 / 全局过渡
+   原则不变：只动 transform 与 opacity，不引入 backdrop-filter
+   ══════════════════════════════════════════════════════════════ */
+
+/* ── 开屏 ─────────────────────────────────────────────────── */
+.splash {
+  position: fixed; inset: 0; z-index: 9999;
+  display: grid; place-items: center;
+  background: #08090b;
+  transition: opacity 520ms var(--ease), visibility 520ms var(--ease);
+}
+.splash.is-out { opacity: 0; visibility: hidden; pointer-events: none; }
+.splash-glow {
+  position: absolute; width: 520px; height: 520px; border-radius: 50%;
+  background: radial-gradient(circle, rgba(56, 224, 160, .16), transparent 62%);
+  animation: splashGlow 2.8s ease-out both;
+}
+.splash-inner { position: relative; text-align: center; padding: 0 28px; }
+.splash-mark {
+  width: 74px; height: 74px; margin: 0 auto 20px; color: var(--accent);
+  animation: splashMark 820ms var(--ease) both;
+}
+.splash-mark svg { width: 100%; height: 100%; display: block; }
+.splash-brand {
+  font: 800 30px/1 var(--font-ui); letter-spacing: .16em; color: var(--text);
+  animation: splashUp 680ms 110ms var(--ease) both;
+}
+.splash-hello {
+  margin-top: 14px; font-size: 14px; line-height: 1.6; color: var(--text-2);
+  animation: splashUp 680ms 250ms var(--ease) both;
+}
+.splash-bar {
+  width: 132px; height: 2px; margin: 26px auto 0;
+  background: rgba(255, 255, 255, .08); border-radius: 2px; overflow: hidden;
+}
+.splash-bar i {
+  display: block; height: 100%; width: 0;
+  background: linear-gradient(90deg, var(--accent), #7af0c4);
+  animation: splashBar 2.6s 120ms cubic-bezier(.4, 0, .2, 1) forwards;
+}
+@keyframes splashBar { to { width: 100%; } }
+@keyframes splashUp { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
+@keyframes splashMark { from { opacity: 0; transform: scale(.86); } to { opacity: 1; transform: none; } }
+@keyframes splashGlow { 0% { opacity: 0; transform: scale(.7); } 40% { opacity: 1; } 100% { opacity: .55; transform: scale(1.06); } }
+
+/* ── 危险确认弹层 ─────────────────────────────────────────── */
+.modal-root[aria-hidden="true"] { pointer-events: none; }
+.modal-mask {
+  position: fixed; inset: 0; z-index: 9000;
+  display: flex; align-items: flex-end; justify-content: center;
+  background: rgba(0, 0, 0, .62);
+  padding: 0 12px calc(12px + env(safe-area-inset-bottom, 0px));
+  animation: fadeIn 200ms ease-out both;
+}
+.modal-card {
+  width: 100%; max-width: 520px;
+  background: var(--surface); border: 1px solid var(--line-strong);
+  border-radius: var(--r-lg); padding: 22px 20px 18px;
+  animation: sheetUp 320ms var(--ease) both;
+}
+.modal-card.is-danger { border-color: rgba(255, 92, 92, .38); }
+.modal-badge {
+  display: inline-block; font: 600 11px/1 var(--font-mono); letter-spacing: .08em;
+  color: var(--danger); background: var(--danger-dim);
+  border: 1px solid rgba(255, 92, 92, .3); padding: 5px 9px; border-radius: 6px;
+}
+.modal-card h3 { margin: 12px 0 8px; font-size: 18px; letter-spacing: -.01em; }
+.modal-card p { font-size: 13.5px; color: var(--text-2); line-height: 1.7; }
+.modal-list { margin: 10px 0 0 18px; font-size: 13px; color: var(--text-2); line-height: 1.8; }
+.modal-list li { list-style: disc; }
+.modal-warn { margin-top: 12px !important; color: var(--warn) !important; font-size: 12.5px !important; }
+.modal-actions { display: flex; gap: 10px; margin-top: 18px; }
+.modal-actions .btn { flex: 1; }
+@keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
+@keyframes sheetUp { from { opacity: 0; transform: translateY(24px); } to { opacity: 1; transform: none; } }
+@media (min-width: 720px) { .modal-mask { align-items: center; padding: 24px; } }
+
+/* ── 危险按钮：灰 → 蓝 ────────────────────────────────────── */
+.btn-danger-solid {
+  background: #34383f; color: #8b929c; border: 1px solid #43484f;
+  transition: background 320ms var(--ease), color 320ms var(--ease),
+              box-shadow 320ms var(--ease), transform 160ms var(--ease);
+}
+.btn-danger-solid.is-locked { cursor: not-allowed; opacity: .92; }
+.btn-danger-solid.is-ready {
+  background: #2f6bff; color: #fff; border-color: #2f6bff;
+  box-shadow: 0 6px 20px rgba(47, 107, 255, .34);
+}
+.btn-danger-solid.is-ready:active { transform: scale(.985); }
+
+/* ── 危险行 / 设备锁定行 ──────────────────────────────────── */
+.feature-item.is-danger-row .feature-tag { color: var(--danger); background: var(--danger-dim); }
+.feature-item.is-locked { opacity: .46; }
+.feature-item.is-locked .feature-desc::after { content: " · 仅小米设备"; color: var(--warn); }
+
+/* ── 电池锁容详情页 ───────────────────────────────────────── */
+.danger-banner {
+  display: flex; gap: 10px; align-items: flex-start;
+  margin: 14px 0 0; padding: 12px 14px; border-radius: 12px;
+  background: var(--danger-dim); border: 1px solid rgba(255, 92, 92, .28);
+  font-size: 12.5px; line-height: 1.65; color: var(--text-2);
+}
+.danger-banner b { color: var(--danger); white-space: nowrap; }
+
+/* ── 全局过渡：列表与卡片入场 ─────────────────────────────── */
+.feature-item { animation: rowIn 340ms var(--ease) both; }
+.feature-item:nth-child(2) { animation-delay: 28ms; }
+.feature-item:nth-child(3) { animation-delay: 56ms; }
+.feature-item:nth-child(4) { animation-delay: 84ms; }
+.feature-item:nth-child(5) { animation-delay: 112ms; }
+.feature-item:nth-child(6) { animation-delay: 140ms; }
+.feature-item:nth-child(7) { animation-delay: 168ms; }
+.feature-item:nth-child(8) { animation-delay: 196ms; }
+.feature-item:nth-child(9) { animation-delay: 224ms; }
+.feature-item:nth-child(10) { animation-delay: 252ms; }
+@keyframes rowIn { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
+
+.dcard { animation: cardIn 300ms var(--ease) both; }
+.dcard:nth-child(2) { animation-delay: 40ms; }
+.dcard:nth-child(3) { animation-delay: 80ms; }
+.dcard:nth-child(4) { animation-delay: 120ms; }
+@keyframes cardIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+
+.dock-item svg { transition: transform 220ms var(--ease); }
+.dock-item.is-active svg { transform: translateY(-1px); }
+.tabbar { transition: background 240ms var(--ease), border-color 240ms var(--ease); }
+.btn { transition: background 180ms var(--ease), color 180ms var(--ease),
+                  border-color 180ms var(--ease), transform 140ms var(--ease); }
+.btn:not(:disabled):active { transform: scale(.985); }
+
+/* ── 无障碍：尊重系统「减少动态效果」────────────────────── */
+@media (prefers-reduced-motion: reduce) {
+  .splash, .splash-glow, .splash-mark, .splash-brand, .splash-hello, .splash-bar i,
+  .feature-item, .dcard, .page.is-active, .modal-card, .modal-mask,
+  .btn, .btn-danger-solid, .dock-item svg {
+    animation: none !important;
+    transition-duration: .001ms !important;
+  }
+}
+
+/* 禁用态开关：让「设备不支持」不只是点不动，而是看得出来 */
+.switch input:disabled + .switch-track { opacity: .4; filter: grayscale(.55); }
+.switch input:disabled + .switch-track .switch-knob { box-shadow: none; }
+
+/* 未收录平台提示条 */
+.plat-warn {
+  margin: 0 0 12px; padding: 11px 13px; border-radius: 10px;
+  background: var(--warn-dim); border: 1px solid rgba(255, 176, 32, .28);
+  color: var(--warn); font-size: 12.5px; line-height: 1.6;
+}

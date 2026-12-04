@@ -224,7 +224,12 @@
     bridge: 'unknown',   // unknown | ok | fail
     busy: false,
     fpsTpl: '',
-    fpsFull: false
+    fpsFull: false,
+    isXiaomi: true,      // 默认放行，只有明确读到 IS_XIAOMI:0 才锁
+    deepSupport: true,
+    sceneSupport: true,  // Scene 配置只有 8 Elite 一套
+    baaSupported: true,  // 本机是否部署了 BAA 抗老化服务
+    deviceLabel: ''
   };
 
   var PAGE_LOADERS = {
@@ -354,6 +359,13 @@
       }
 
       var dev = m.MARKET || m.MODEL || m.BRAND || '--';
+      state.deviceLabel = dev;
+      if (m.IS_XIAOMI === '0') state.isXiaomi = false;
+      else if (m.IS_XIAOMI === '1') state.isXiaomi = true;
+      state.deepSupport = m.DEEP_SUPPORT !== '0';
+      state.sceneSupport = m.SCENE_SUPPORT !== '0';
+      state.baaSupported = m.BAA_SUPPORT !== '0';
+      if (m.SOC_NAME) setText($('brand-sub'), m.SOC_NAME + ' · 调度核心');
       setText($('i-device'), dev);
       setText($('i-soc'), m.SOC || '--');
       setText($('i-arch'), m.ABI || '--');
@@ -640,7 +652,7 @@
                icon: '<path d="m12 3 8 4.6v9.8L12 21l-8-4.6V7.6L12 3Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="m12 9.4 3.4 2v4L12 17.4l-3.4-2v-4L12 9.4Z" stroke="currentColor" stroke-width="1.3" opacity=".65"/>' }
   };
 
-  var FEATURE_ORDER = ['nexus-core', 'scene', 'mvt', 'nexus-cache', 'dex2oat', 'vulkan', 'gamefreq', 'gamefps', 'cloudcontrol'];
+  var FEATURE_ORDER = ['nexus-core', 'scene', 'mvt', 'nexus-cache', 'dex2oat', 'vulkan', 'gamefreq', 'gamefps', 'batteryunlock', 'cloudcontrol'];
 
   FEATURE_META['cloudcontrol'] = {
     name: '云控治理', desc: '冻结小米云端下发的性能策略，避免锁帧与限频', tag: '系统',
@@ -657,6 +669,141 @@
     icon: '<path d="M4 16.5V9.8c0-.9.7-1.6 1.6-1.6h2.1c.5 0 1-.2 1.3-.6l1.4-1.6c.4-.4.9-.6 1.4-.6h3.4c.5 0 1 .2 1.4.6l1.4 1.6c.3.4.8.6 1.3.6h2.1c.9 0 1.6.7 1.6 1.6v6.7c0 .9-.7 1.6-1.6 1.6H5.6c-.9 0-1.6-.7-1.6-1.6Z" stroke="currentColor" stroke-width="1.5"/><circle cx="12" cy="13.2" r="3.1" stroke="currentColor" stroke-width="1.5"/><path d="M17.6 10.6h.01" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>'
   };
 
+  FEATURE_META['batteryunlock'] = {
+    name: '电池解容', desc: '禁用 BAA 老化降压，让系统重新认回被策略压住的容量', tag: '危险',
+    danger: true, xiaomiOnly: true,
+    icon: '<rect x="3" y="7" width="15" height="10" rx="2.6" stroke="currentColor" stroke-width="1.5"/><path d="M20 10.5v3" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M8.2 10.2v3.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><path d="m11.4 9.4 2.6 5.2M14 9.4l-2.6 5.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>'
+  };
+
+  /* ─────────── 危险功能确认（5 秒倒计时，灰→蓝）─────────── */
+  // 规格：打开前必须弹提示；确认按钮前 5 秒为灰色禁用，倒计时结束转蓝才可点。
+  function dangerConfirm(opt, onOk) {
+    var root = $('modal-root');
+    if (!root) {
+      if (window.confirm(opt.title + '\n' + opt.body)) onOk();
+      return;
+    }
+    root.innerHTML =
+      '<div class="modal-mask" id="dmask">' +
+        '<div class="modal-card is-danger" role="dialog" aria-modal="true" aria-labelledby="dm-title">' +
+          '<div class="modal-badge">危险功能</div>' +
+          '<h3 id="dm-title">' + opt.title + '</h3>' +
+          '<p>' + opt.body + '</p>' +
+          (opt.list ? '<ul class="modal-list">' + opt.list + '</ul>' : '') +
+          '<p class="modal-warn">后果自负 · 请确认你已了解上述风险</p>' +
+          '<div class="modal-actions">' +
+            '<button class="btn btn-ghost" id="dm-cancel">取消</button>' +
+            '<button class="btn btn-danger-solid is-locked" id="dm-ok" disabled>请等待 5 秒</button>' +
+          '</div>' +
+        '</div>' +
+      '</div>';
+    root.setAttribute('aria-hidden', 'false');
+
+    var ok = $('dm-ok'), cancel = $('dm-cancel'), mask = $('dmask');
+    var left = 5;
+    var timer = setInterval(function () {
+      left--;
+      if (left > 0) { ok.textContent = '请等待 ' + left + ' 秒'; return; }
+      clearInterval(timer);
+      ok.disabled = false;
+      ok.classList.remove('is-locked');
+      ok.classList.add('is-ready');     // 灰 → 蓝，此刻才可点
+      ok.textContent = '确定开启';
+    }, 1000);
+
+    function close() {
+      clearInterval(timer);
+      root.innerHTML = '';
+      root.setAttribute('aria-hidden', 'true');
+    }
+    cancel.addEventListener('click', close);
+    mask.addEventListener('click', function (e) { if (e.target === mask) close(); });
+    ok.addEventListener('click', function () {
+      if (ok.disabled) return;
+      close();
+      onOk();
+    });
+  }
+
+  /* ─────────── 电池解容详情页 ─────────── */
+  function buSupportText(m) {
+    if (m.SUPPORTED !== '1') return '本机未检测到 BAA 服务';
+    if (m.ENABLED === '1' && m.ACTIVE === '1') return '已生效';
+    if (m.ENABLED === '1') return '已配置，重启后生效';
+    return '未启用';
+  }
+
+  function renderBatteryUnlock() {
+    var meta = FEATURE_META['batteryunlock'];
+
+    ctl('batteryunlock status').then(function (r) {
+      var m = kv(r.out || '');
+      var xiaomi = m.XIAOMI !== '0';
+      var sup = m.SUPPORTED === '1';
+      var on = m.ENABLED === '1';
+      var ov = m.OVERRIDE === '1';
+      var act = m.ACTIVE === '1';
+      var pids = (m.PIDS || '无');
+      var hasData = m.DATA === '1';
+      var hasBak = m.BACKUP === '1';
+
+      var note;
+      if (!xiaomi) note = '当前设备不是小米/红米/POCO，本功能在 shell 层已硬禁用。';
+      else if (!sup) note = '本机没有部署 battantiaging-service，不存在老化降压，无需解容。';
+      else if (!on) note = '开启后会在下次开机阻止 BAA 启动，充电截止电压回到出厂未降压值。';
+      else if (act) note = 'BAA 已停止且覆盖文件就位，当前处于解容状态。';
+      else note = '覆盖文件已创建，但服务仍在运行。重启后才会彻底阻断。';
+
+      var actRow = on
+        ? rowHtml('bu-restore', '恢复原厂策略', '移除覆盖文件并还原学习数据，重启后 BAA 重新接管')
+        : rowHtml('bu-backup', '备份学习数据', '把 BAA 当前的电芯参数存一份，便于回滚');
+
+      var html = heroHtml(meta.icon, '电池解容', 'BAA 老化降压禁用 · 危险操作') +
+        '<div class="danger-banner"><b>危险功能</b><span>禁用后电池失去厂商老化降压保护。长期高温满电会加速衰减，极端情况有鼓包风险。使用后果自负。</span></div>' +
+        cardHtml('当前状态',
+          specRow('解容开关', buSupportText(m), on) +
+          specRow('BAA 服务', sup ? '已检测到' : '不存在') +
+          specRow('覆盖文件', ov ? '已就位' : '未创建') +
+          specRow('运行进程', pids === '无' ? '未运行' : pids) +
+          specRow('学习数据', hasData ? '存在' : '已清空') +
+          specRow('数据备份', hasBak ? '已备份' : '无') +
+          specRow('程序路径', m.BIN || '--'),
+          note) +
+        cardHtml('原理',
+          '<div class="dcard-note">小米的 battantiaging-service 会在循环次数上升、SOH 下降后，按预置策略下调充电截止电压（FvDown）。这就是「标称 7100mAh、系统只认 6800mAh」的来源。' +
+          '本功能让该服务不再启动，充电电压回到出厂未降压值。</div>' +
+          '<div class="row-hint">它不会让衰减的电芯变新，只释放被策略压住的那部分。电池真实 SOH 不变。</div>') +
+        cardHtml('动作', actRow);
+
+      detailShell(meta, html);
+      $('detail-switch-wrap').style.display = (xiaomi && sup) ? '' : 'none';
+      bindBatteryUnlockActions(m, on);
+    }, function () {
+      detailShell(meta, '<div class="dcard"><div class="dcard-note">读取解容状态超时，请稍后重试。</div></div>');
+    });
+  }
+
+  function bindBatteryUnlockActions(m, on) {
+    var restore = $('bu-restore');
+    if (restore) restore.addEventListener('click', function () {
+      ctl('batteryunlock off', true).then(function (r) {
+        var ok = /^OK/.test((r.out || '').trim());
+        toast(ok ? '已恢复原厂策略，重启后 BAA 重新接管' : '恢复失败');
+        if (ok) { state.features['batteryunlock'] = 'disabled'; }
+        loadFeatures();
+        setTimeout(function () { if (state.detailId === 'batteryunlock') renderBatteryUnlock(); }, 500);
+      });
+    });
+
+    var bak = $('bu-backup');
+    if (bak) bak.addEventListener('click', function () {
+      ctl('batteryunlock backup', true).then(function (r) {
+        toast(/^OK/.test((r.out || '').trim()) ? '学习数据已备份' : '备份失败');
+        renderBatteryUnlock();
+      });
+    });
+  }
+
   /* ─────────── 功能详情二级页 ─────────── */
   function kv(out) {
     var map = {};
@@ -669,11 +816,14 @@
   }
 
   function detailShell(meta, bodyHtml) {
+    // meta 里没有 id 字段，必须用 state.detailId 兜底；否则开关永远读 undefined
+    // 落到默认值 enabled，表现为「详情页开关恒为开启、点一下反被当成关闭」。
+    var fid = meta.id || state.detailId;
     $('detail-eyebrow').textContent = meta.eyebrow || 'Module';
     $('detail-title').textContent = meta.name;
     var sw = $('detail-switch');
-    sw.checked = (state.features[meta.id] || 'enabled') === 'enabled';
-    sw.disabled = (state.features[meta.id] || 'enabled') === 'uninstalled';
+    sw.checked = (state.features[fid] || 'enabled') === 'enabled';
+    sw.disabled = (state.features[fid] || 'enabled') === 'uninstalled';
     $('detail-switch-wrap').style.display = meta.noSwitch ? 'none' : '';
     $('detail-body').innerHTML = bodyHtml;
   }
@@ -1686,7 +1836,8 @@
     vulkan: renderVulkanDetail,
     gamefps: renderGameFpsDetail,
     gamefreq: renderGameFreqDetail,
-    cloudcontrol: renderCloudDetail
+    cloudcontrol: renderCloudDetail,
+    batteryunlock: renderBatteryUnlock
   };
 
   function openDetail(id) {
@@ -1730,14 +1881,26 @@
       return;
     }
     var html = '';
+    // 未收录平台：写频类功能已在 service 层跳过，界面明确告知，避免"看着开了其实没生效"
+    if (!state.deepSupport) {
+      html += '<div class="plat-warn">当前平台未收录，写频类功能（定频 / 温控上限）已自动降级，仅保留只读展示。</div>';
+    }
     FEATURE_ORDER.forEach(function (id) {
       var meta = FEATURE_META[id];
       if (!meta) return;
       var st = map[id] || 'enabled';
       var on = st === 'enabled';
-      var tagText = st === 'uninstalled' ? '已卸载' : (on ? meta.tag : '已停用');
+      var sceneLocked = (id === 'scene') && !state.sceneSupport;
+      var baaLocked = (id === 'batteryunlock') && !state.baaSupported;
+      var locked = (!!meta.xiaomiOnly && !state.isXiaomi) || sceneLocked || baaLocked;
+      var tagText = sceneLocked ? '本平台不支持'
+        : (baaLocked ? '本机无 BAA'
+        : (locked ? '设备不支持'
+        : (meta.danger ? '危险'
+        : (st === 'uninstalled' ? '已卸载' : (on ? meta.tag : '已停用')))));
       html += '' +
-        '<div class="feature-item' + (on ? '' : ' is-off') + '" data-feature="' + id + '">' +
+        '<div class="feature-item' + (on ? '' : ' is-off') + (locked ? ' is-locked' : '') +
+          (meta.danger ? ' is-danger-row' : '') + '" data-feature="' + id + '">' +
           '<div class="feature-icon"><svg viewBox="0 0 24 24" fill="none">' + meta.icon + '</svg></div>' +
           '<div class="feature-body">' +
             '<div class="feature-name">' + meta.name +
@@ -1746,7 +1909,7 @@
             '<div class="feature-desc">' + meta.desc + '</div>' +
           '</div>' +
           '<label class="switch"><input type="checkbox" data-toggle="' + id + '"' + (on ? ' checked' : '') +
-            (st === 'uninstalled' ? ' disabled' : '') + '><span class="switch-track"><span class="switch-knob"></span></span></label>' +
+            (st === 'uninstalled' || locked ? ' disabled' : '') + '><span class="switch-track"><span class="switch-knob"></span></span></label>' +
         '</div>';
     });
     box.innerHTML = html;
@@ -1761,7 +1924,12 @@
     qsa('.feature-item', box).forEach(function (item) {
       item.addEventListener('click', function (e) {
         if (e.target.closest('.switch')) return;
-        openDetail(item.getAttribute('data-feature'));
+        var fid = item.getAttribute('data-feature');
+        var fm = FEATURE_META[fid];
+        if (fm && fm.xiaomiOnly && !state.isXiaomi) { toast('小米设备专属功能，当前设备不可用'); return; }
+        if (fid === 'scene' && !state.sceneSupport) { toast('当前平台没有 Scene 配置，仅骁龙 8 Elite 可用'); return; }
+        if (fid === 'batteryunlock' && !state.baaSupported) { toast('本机没有 BAA 服务，不存在老化降压，无需解容'); return; }
+        openDetail(fid);
       });
     });
   }
@@ -1769,6 +1937,57 @@
   function onFeatureToggle(id, enable, inp) {
     var item = inp.closest('.feature-item');
     var meta = FEATURE_META[id] || { name: id };
+
+    if (id === 'batteryunlock') {
+      if (!state.isXiaomi) { inp.checked = false; toast('小米设备专属功能，当前设备不可用'); return; }
+      if (!enable) {
+        inp.disabled = true;
+        ctl('feat off batteryunlock', true).then(function (r) {
+          inp.disabled = false;
+          var ok = /^OK/.test((r.out || '').trim());
+          var msg = (r.out || '').replace(/^ERR:/, '').trim();
+          // 「已关闭但学习数据没还原」是部分成功：功能确实关了，
+          // 开关必须留在"关"，否则和真实状态相反。只需把备份保留的事告诉用户。
+          var partial = !ok && msg.indexOf('解容已关闭') >= 0;
+          if (ok || partial) {
+            state.features[id] = 'disabled';
+            if (item) item.classList.add('is-off');
+            toast(ok ? '电池解容已关闭，重启后 BAA 重新接管' : msg);
+          } else {
+            inp.checked = true;
+            toast(msg || '操作失败');
+          }
+        });
+        return;
+      }
+      // 开启是危险动作：先回滚 UI，确认通过后才真正下发
+      inp.checked = false;
+      dangerConfirm({
+        title: '开启电池解容？',
+        body: '该功能会阻止小米 BAA 电池抗老化服务启动，让充电截止电压回到出厂未降压值。',
+        list: '<li>禁用后电池失去厂商的老化降压保护，衰减会加快</li>' +
+              '<li>长期高温满电存在鼓包风险，夏天边充边玩尤其明显</li>' +
+              '<li>只释放被策略压住的容量，不会让已衰减的电芯变新</li>' +
+              '<li>可随时关闭；卸载模块会自动恢复</li>'
+      }, function () {
+        inp.disabled = true;
+        ctl('feat on batteryunlock', true).then(function (r) {
+          inp.disabled = false;
+          var ok = /^OK/.test((r.out || '').trim());
+          if (ok) {
+            state.features[id] = 'enabled';
+            inp.checked = true;
+            if (item) item.classList.remove('is-off');
+            toast('电池解容已开启，重启后彻底生效');
+          } else {
+            inp.checked = false;
+            var msg = (r.out || '').replace(/^ERR:/, '');
+            toast(msg === 'NO_BAA' ? '本机没有 BAA 服务，无需解容' : (msg || '开启失败'));
+          }
+        });
+      });
+      return;
+    }
     if (id === 'cloudcontrol') {
       inp.disabled = true;
       ctl('cloud set enabled ' + (enable ? '1' : '0'), true).then(function (r) {
@@ -2043,6 +2262,58 @@
       var id = state.detailId;
       if (!id) return;
       var meta = FEATURE_META[id] || { name: id };
+      if (id === 'batteryunlock') {
+        if (!state.isXiaomi) { dsw.checked = false; toast('小米设备专属功能，当前设备不可用'); return; }
+        if (!dsw.checked) {
+          dsw.disabled = true;
+          ctl('feat off batteryunlock', true).then(function (r) {
+            dsw.disabled = false;
+            var ok = /^OK/.test((r.out || '').trim());
+            var msg = (r.out || '').replace(/^ERR:/, '').trim();
+            // 同主列表：部分成功也按"已关闭"渲染，不能把开关拨回开启态
+            var partial = !ok && msg.indexOf('解容已关闭') >= 0;
+            if (ok || partial) {
+              state.features[id] = 'disabled';
+              dsw.checked = false;
+              toast(ok ? '电池解容已关闭，重启后 BAA 重新接管' : msg);
+              loadFeatures();
+              setTimeout(function () { if (state.detailId === 'batteryunlock') renderBatteryUnlock(); }, 600);
+            } else {
+              dsw.checked = true;
+              toast(msg || '关闭失败');
+            }
+          }, function () {
+            dsw.disabled = false;
+            dsw.checked = true;
+            toast('操作超时');
+          });
+          return;
+        }
+        dsw.checked = false;
+        dangerConfirm({
+          title: '开启电池解容？',
+          body: '该功能会阻止小米 BAA 电池抗老化服务启动，让充电截止电压回到出厂未降压值。',
+          list: '<li>禁用后电池失去厂商的老化降压保护，衰减会加快</li>' +
+                '<li>长期高温满电存在鼓包风险，夏天边充边玩尤其明显</li>' +
+                '<li>只释放被策略压住的容量，不会让已衰减的电芯变新</li>' +
+                '<li>可随时关闭；卸载模块会自动恢复</li>'
+        }, function () {
+          ctl('feat on batteryunlock', true).then(function (r) {
+            if (/^OK/.test((r.out || '').trim())) {
+              state.features[id] = 'enabled';
+              dsw.checked = true;
+              toast('电池解容已开启，重启后彻底生效');
+              loadFeatures();
+              setTimeout(function () { if (state.detailId === 'batteryunlock') renderBatteryUnlock(); }, 600);
+            } else {
+              dsw.checked = false;
+              var msg = (r.out || '').replace(/^ERR:/, '');
+              toast(msg === 'NO_BAA' ? '本机没有 BAA 服务，无需解容' : (msg || '开启失败'));
+            }
+          });
+        });
+        return;
+      }
       if (id === 'cloudcontrol') {
         ctl('cloud set enabled ' + (dsw.checked ? '1' : '0'), true).then(function (r) {
           if (/^OK/.test((r.out || '').trim())) {
@@ -2146,8 +2417,43 @@
     });
   }
 
+  /* ─────────── 开屏动画 ─────────── */
+  // 3 秒；文案里的机型取自 ctl status 的 MARKET / MODEL。
+  // 若 reduced-motion 开启则缩短到 0.5s，不做无意义的等待。
+  function runSplash() {
+    var el = $('splash');
+    if (!el) return;
+    var reduce = false;
+    try { reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches; } catch (e) {}
+    var hold = reduce ? 500 : 3000;
+    var hello = $('splash-hello');
+
+    function dismiss() {
+      if (!el || el.classList.contains('is-out')) return;
+      el.classList.add('is-out');
+      setTimeout(function () {
+        if (el && el.parentNode) el.parentNode.removeChild(el);
+      }, 560);
+    }
+
+    ctl('status').then(function (r) {
+      var m = parseKV(r.out || '');
+      var dev = (m.MARKET || m.MODEL || '').trim();
+      if (dev && hello) hello.textContent = '欢迎尊贵的 ' + dev + ' 用户使用本模块';
+      if (m.IS_XIAOMI === '0') state.isXiaomi = false;
+      else if (m.IS_XIAOMI === '1') state.isXiaomi = true;
+      state.deepSupport = m.DEEP_SUPPORT !== '0';
+      state.sceneSupport = m.SCENE_SUPPORT !== '0';
+      state.baaSupported = m.BAA_SUPPORT !== '0';
+      state.deviceLabel = dev || state.deviceLabel;
+    }, function () {});
+
+    setTimeout(dismiss, hold);
+  }
+
   /* ─────────── 启动 ─────────── */
   function boot() {
+    runSplash();
     loadTheme();
 
     var savedRate = 3000;

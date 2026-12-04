@@ -54,6 +54,17 @@ HARDWARE=$(echo "$HARDWARE_RAW" | tr 'A-Z' 'a-z')
 DEVICE_MODEL=$(getprop ro.product.model 2>/dev/null)
 DEVICE_BRAND=$(getprop ro.product.brand 2>/dev/null)
 DEVICE_NAME=$(getprop ro.product.device 2>/dev/null)
+MARKET_NAME=$(getprop ro.product.marketname 2>/dev/null)
+# 小米系判定：brand 为主，MIUI/HyperOS 属性兜底（部分改版机 brand 被第三方 ROM 改写）
+IS_XIAOMI=0
+case "$DEVICE_BRAND" in
+    Xiaomi|Redmi|POCO|xiaomi|redmi|poco|XIAOMI|REDMI|POCOPHONE) IS_XIAOMI=1 ;;
+esac
+if [ "$IS_XIAOMI" != "1" ]; then
+    _mi=$(getprop ro.miui.ui.version.name 2>/dev/null)
+    _hy=$(getprop ro.mi.os.version.name 2>/dev/null)
+    if [ -n "$_mi" ] || [ -n "$_hy" ]; then IS_XIAOMI=1; fi
+fi
 MIUI_VERSION=$(getprop ro.miui.ui.version.name 2>/dev/null)
 HYPEROS_VERSION=$(getprop ro.mi.os.version.name 2>/dev/null)
 ANDROID_VERSION=$(getprop ro.build.version.release 2>/dev/null)
@@ -169,45 +180,47 @@ log_info "Root类型: $ROOT_TYPE 架构: $ARCH"
 # SOC 映射（内置映射表，支持 ro.soc.model 精确匹配 + ro.hardware 前缀匹配）
 SOC_NAME=""
 SOC_FOLDER=""
+# v5.8：机型库从「K90 单平台」扩展为骁龙 888 → 8 Elite Gen 5 / 天玑 9000 → 9400+。
+# SOC_ID 用于匹配 scripts/platform/<id>.conf；SOC_FOLDER 决定沿用哪套现成调度配置。
+# 注意：只有 sm8750 有完整 8E 配置集，其余平台会由安装流程自动跳过 Scene，
+# 并用运行时读取的真实 OPP 走通用调度，绝不套用 8E 的频率数值。
+SOC_ID=""
+DEEP_SUPPORT=0
 case "$SOC_MODEL" in
-    sm8650) SOC_NAME="8Gen3"; SOC_FOLDER="8gen3" ;;
-    sm8550) SOC_NAME="8Gen2"; SOC_FOLDER="8gen2" ;;
-    sm8475|sm8450) SOC_NAME="8Gen1"; SOC_FOLDER="8gen1" ;;
-    sm8350) SOC_NAME="888"; SOC_FOLDER="888" ;;
-    sm8250) SOC_NAME="865"; SOC_FOLDER="865" ;;
-    sm8150) SOC_NAME="855"; SOC_FOLDER="855" ;;
-    sm7350) SOC_NAME="870"; SOC_FOLDER="870" ;;
-    sm7325) SOC_NAME="780G"; SOC_FOLDER="780G" ;;
-    sm7225) SOC_NAME="778G"; SOC_FOLDER="778G" ;;
-    sm6375) SOC_NAME="695"; SOC_FOLDER="695" ;;
-    sm6225) SOC_NAME="680"; SOC_FOLDER="680" ;;
-    sm8750) SOC_NAME="8Elite"; SOC_FOLDER="8E" ;;
-    sm8735) SOC_NAME="8SGen4"; SOC_FOLDER="8Sgen4" ;;
-    sm7675) SOC_NAME="8SGen3"; SOC_FOLDER="8Sgen3" ;;
-    mt6983) SOC_NAME="天玑9200"; SOC_FOLDER="d9200" ;;
-    mt6985) SOC_NAME="天玑9200+"; SOC_FOLDER="d9200" ;;
-    mt6989) SOC_NAME="天玑9300"; SOC_FOLDER="d9300" ;;
-    mt6991) SOC_NAME="天玑9500"; SOC_FOLDER="d9500" ;;
-    mt6895) SOC_NAME="天玑8200"; SOC_FOLDER="d8200" ;;
-    mt6893) SOC_NAME="天玑8100"; SOC_FOLDER="d8100" ;;
-    mt6877) SOC_NAME="天玑8000"; SOC_FOLDER="d8100" ;;
-    mt6878) SOC_NAME="天玑8100-MAX"; SOC_FOLDER="d8100" ;;
-    mt6897) SOC_NAME="天玑8300"; SOC_FOLDER="d8300" ;;
-    mt6993) SOC_NAME="天玑9400"; SOC_FOLDER="d9400" ;;
-    *) SOC_NAME="未知处理器"; SOC_FOLDER="8gen3" ;;
+    sm8750) SOC_NAME="骁龙 8 Elite";         SOC_ID="sm8750"; SOC_FOLDER="8E" ;;
+    sm8850) SOC_NAME="骁龙 8 Elite Gen 5";   SOC_ID="sm8850"; SOC_FOLDER="8E5" ;;
+    sm8650) SOC_NAME="骁龙 8 Gen 3";         SOC_ID="sm8650"; SOC_FOLDER="8gen3" ;;
+    sm8550) SOC_NAME="骁龙 8 Gen 2";         SOC_ID="sm8550"; SOC_FOLDER="8gen2" ;;
+    sm8475) SOC_NAME="骁龙 8+ Gen 1";        SOC_ID="sm8475"; SOC_FOLDER="8gen1" ;;
+    sm8450) SOC_NAME="骁龙 8 Gen 1";         SOC_ID="sm8450"; SOC_FOLDER="8gen1" ;;
+    sm8350) SOC_NAME="骁龙 888 / 888+";      SOC_ID="sm8350"; SOC_FOLDER="888" ;;
+    sm8735) SOC_NAME="骁龙 8s Gen 4";        SOC_ID="sm8735"; SOC_FOLDER="8Sgen4" ;;
+    sm7675) SOC_NAME="骁龙 8s Gen 3";        SOC_ID="sm7675"; SOC_FOLDER="8Sgen3" ;;
+    mt6991) SOC_NAME="天玑 9400 / 9400+";    SOC_ID="mt6991"; SOC_FOLDER="d9400" ;;
+    mt6989) SOC_NAME="天玑 9300 / 9300+";    SOC_ID="mt6989"; SOC_FOLDER="d9300" ;;
+    mt6985) SOC_NAME="天玑 9100 / 9200 / 9200+"; SOC_ID="mt6985"; SOC_FOLDER="d9200" ;;
+    mt6983) SOC_NAME="天玑 9000 / 9000+";    SOC_ID="mt6983"; SOC_FOLDER="d9000" ;;
+    *) SOC_NAME="未收录处理器"; SOC_ID="unknown"; SOC_FOLDER="" ;;
 esac
 
 # ro.hardware 兜底（ro.soc.model 为空时）
 if [ -z "$SOC_MODEL" ] && [ -n "$HARDWARE" ]; then
     SOC_MODEL="$HARDWARE"
     case "$SOC_MODEL" in
-        sm8650*) SOC_NAME="8Gen3"; SOC_FOLDER="8gen3" ;;
-        sm8550*) SOC_NAME="8Gen2"; SOC_FOLDER="8gen2" ;;
-        sm8450*|sm8475*) SOC_NAME="8Gen1"; SOC_FOLDER="8gen1" ;;
-        sm8750*|sm8630*) SOC_NAME="8Elite"; SOC_FOLDER="8E" ;;
-        sm8735*) SOC_NAME="8SGen4"; SOC_FOLDER="8Sgen4" ;;
-        sm7675*) SOC_NAME="8SGen3"; SOC_FOLDER="8Sgen3" ;;
-        *) SOC_NAME="未知处理器"; SOC_FOLDER="8gen3" ;;
+        sm8750*) SOC_NAME="骁龙 8 Elite"; SOC_ID="sm8750"; SOC_FOLDER="8E" ;;
+        sm8850*) SOC_NAME="骁龙 8 Elite Gen 5"; SOC_ID="sm8850"; SOC_FOLDER="8E5" ;;
+        sm8650*) SOC_NAME="骁龙 8 Gen 3"; SOC_ID="sm8650"; SOC_FOLDER="8gen3" ;;
+        sm8550*) SOC_NAME="骁龙 8 Gen 2"; SOC_ID="sm8550"; SOC_FOLDER="8gen2" ;;
+        sm8475*) SOC_NAME="骁龙 8+ Gen 1"; SOC_ID="sm8475"; SOC_FOLDER="8gen1" ;;
+        sm8450*) SOC_NAME="骁龙 8 Gen 1"; SOC_ID="sm8450"; SOC_FOLDER="8gen1" ;;
+        sm8350*) SOC_NAME="骁龙 888 / 888+"; SOC_ID="sm8350"; SOC_FOLDER="888" ;;
+        sm8735*) SOC_NAME="骁龙 8s Gen 4"; SOC_ID="sm8735"; SOC_FOLDER="8Sgen4" ;;
+        sm7675*) SOC_NAME="骁龙 8s Gen 3"; SOC_ID="sm7675"; SOC_FOLDER="8Sgen3" ;;
+        mt6991*) SOC_NAME="天玑 9400 / 9400+"; SOC_ID="mt6991"; SOC_FOLDER="d9400" ;;
+        mt6989*) SOC_NAME="天玑 9300 / 9300+"; SOC_ID="mt6989"; SOC_FOLDER="d9300" ;;
+        mt6985*) SOC_NAME="天玑 9100 / 9200 / 9200+"; SOC_ID="mt6985"; SOC_FOLDER="d9200" ;;
+        mt6983*) SOC_NAME="天玑 9000 / 9000+"; SOC_ID="mt6983"; SOC_FOLDER="d9000" ;;
+        *) SOC_NAME="未收录处理器"; SOC_ID="unknown"; SOC_FOLDER="" ;;
     esac
 fi
 
@@ -260,6 +273,13 @@ if [ "$SOC_FOLDER" = "8gen3" ]; then
     fi
 fi
 
+# 平台能力声明：只允许已收录平台写频，未收录一律只读
+if [ -n "$SOC_ID" ] && [ -f "$MODPATH/scripts/platform/${SOC_ID}.conf" ]; then
+    DEEP_SUPPORT=$(grep '^DEEP_SUPPORT=' "$MODPATH/scripts/platform/${SOC_ID}.conf" 2>/dev/null | cut -d= -f2)
+    case "$DEEP_SUPPORT" in 0|1) ;; *) DEEP_SUPPORT=0 ;; esac
+fi
+[ -z "$DEEP_SUPPORT" ] && DEEP_SUPPORT=0
+
 SOC_DISPLAY="${SOC_MODEL_RAW:-${HARDWARE_RAW:-${SOC_PLATFORM:-未知}}}"
 [ -n "$SOC_NAME" ] && SOC_DISPLAY="${SOC_NAME} (${SOC_DISPLAY})"
 
@@ -310,7 +330,7 @@ elif [ -n "$DEVICE_BRAND" ] && [ -n "$DEVICE_MODEL" ]; then
     ui_print "  机型: $DEVICE_BRAND $DEVICE_MODEL"
 fi
 ui_print "  处理器: ${SOC_DISPLAY}"
-[ -n "$SOC_CLUSTERS" ] && ui_print "  CPU架构: ${SOC_CLUSTERS}"
+[ -n "$SOC_CLUSTERS" ] && ui_print "  CPU架构: ${SOC_CLUSTERS:-运行时探测}"
 if [ -n "$SYSTEM_TYPE" ]; then
     ui_print "  系统: $SYSTEM_TYPE"
 fi
@@ -1105,10 +1125,9 @@ log_step "开始部署模块"
 # ─────────────────────────────────────────────────────────────
 BACKUP_DIR="$MODPATH/scripts/.deploy_backup"
 # 功能 -> 需要快照的文件/目录 (相对 MODPATH，用 : 分隔多个)
-# ===== K90 专版：平台与功能固定，不再询问 =====
-SOC_NAME="8Elite"
-SOC_FOLDER="8E"
-SOC_CLUSTERS="2+6"
+# ===== 平台与功能固定，不再询问（SOC 由上方自动检测决定） =====
+# v5.8 移除 K90 硬编码：此前无论检测到什么，都会被强制改回 8E，
+# 导致非 K90 机型刷入后仍按 SM8750 的簇结构写频。
 INSTALL_CORE=1
 INSTALL_SCENE=1
 INSTALL_MVT=1
@@ -1120,7 +1139,7 @@ VULKAN_VERSION="1.4"
 # K90 为新机型，关闭 Vulkan 渲染回退机制以释放性能
 VK_FALLBACK_MECH=0
 
-_SOC_TYPE_FOLDER="8E"
+_SOC_TYPE_FOLDER="${SOC_FOLDER:-8E}"
 FEATURE_FILES="nexus-core:nexus-core:applist.conf:ebpf:bin scene:scripts/scene:scripts/scene/scene_backup mvt:scripts/thermal/mvt_thermal.sh:scripts/thermal/thermal_config_mvt.conf:scripts/thermal nexus-cache:nexus-cache:scripts/cache_config.conf dex2oat:scripts/dex2oat vulkan:scripts/vulkan webui:webroot"
 if [ ! -d "$BACKUP_DIR" ]; then
     log_step "快照模块功能原始文件 (供功能管理还原)"
@@ -1227,9 +1246,14 @@ latest_conf() {
     done
     echo "$best"
 }
-# 优先选用 <soc>_new list 目录下版本号最新的线程配置 (如 module V2.1.prop / module ALK V2.0.prop)
-SOC_NEW_LIST_DIR="$MODPATH/scripts/config/${SOC_FOLDER:-8gen3}_new list"
-SOC_CONFIG_FILE=$(latest_conf "$SOC_NEW_LIST_DIR" ".prop")
+# 配置选择优先级（v5.9.1 修正）：
+#   `*_new list/*.prop` 只是说明性文件（实测 8 Elite 只有 38 条规则），
+#   原逻辑把它排在最前，导致 8E 丢掉 applist LOVE 的 791 条规则。
+#   现在优先完整 applist，再退到带版本号的 LOVE/ALK。
+SOC_CONFIG_FILE=""
+for _cand in "$SOC_CONFIG_DIR/applist.conf" "$SOC_CONFIG_DIR"/applist\ V*.conf; do
+    [ -f "$_cand" ] && { SOC_CONFIG_FILE="$_cand"; break; }
+done
 # 回退: <soc> 目录下 LOVE/*.conf 最新版本
 [ -z "$SOC_CONFIG_FILE" ] && SOC_CONFIG_FILE=$(latest_conf "$SOC_CONFIG_DIR" ".conf" "LOVE")
 # 再回退: <soc> 目录下任意带版本号的 *.conf 最新
@@ -1797,16 +1821,14 @@ elif [ -d "$MODPATH/scripts/game" ]; then
     ui_print "  [OK] 游戏三倍速 (默认开启)"
 fi
 
-if [ "$INSTALL_COMPAT" = "1" ]; then
-    rm -f "$MODPATH/scripts/battery/battery_unlock.sh" "$MODPATH/scripts/battery/battery_unlock_state"
-    log_info "兼容安装: 跳过电池锁容解除"
-    ui_print "  >> 跳过电池锁容解除 (兼容安装)"
-elif [ -f "$MODPATH/scripts/battery/battery_unlock.sh" ]; then
-    set_perm "$MODPATH/scripts/battery/battery_unlock.sh" 0 0 0755
-    echo "1" > "$MODPATH/scripts/battery/battery_unlock_state"
-    log_ok "电池锁容解除: 默认开启"
-    ui_print "  [OK] 电池锁容解除 (默认开启)"
+# 电池解容：BAA 老化降压禁用（危险，默认关闭，由用户在 WebUI 显式开启）
+if [ -f "$MODPATH/scripts/battery/baa_disable.sh" ]; then
+    set_perm "$MODPATH/scripts/battery/baa_disable.sh" 0 0 0755
+    log_ok "电池解容: 已就绪（默认关闭）"
+    ui_print "  [OK] 电池解容 (默认关闭，需手动开启)"
 fi
+# 循环次数修复：v5.9.2 起整块移除（写 fg 节点可能直通 NVM，不可逆）
+ui_print "  [--] 循环次数修复已移除（写 NVM 不可逆）"
 
 if [ "$INSTALL_DEX2OAT" = "1" ]; then
     if [ -f "$MODPATH/scripts/dex2oat/dex2oat_tune.sh" ]; then
@@ -1933,7 +1955,7 @@ mkdir -p "$MODPATH/scripts"
 # Scene 基础目录统一用 8gen3 (6核专用子目录 scene_config_hp_6c 由运行时 is_6core_8gen3 动态选择)
 _SOC_TYPE_FOLDER="${SOC_FOLDER:-8gen3}"
 [ "$_is_6core" = "1" ] && _SOC_TYPE_FOLDER="8gen3"
-echo "soc_folder=8E" > "$MODPATH/scripts/soc_type.conf"
+echo "soc_folder=${_SOC_TYPE_FOLDER}" > "$MODPATH/scripts/soc_type.conf"
 echo "soc_name=${SOC_NAME:-未知}" >> "$MODPATH/scripts/soc_type.conf"
 echo "soc_model=${SOC_MODEL:-未知}" >> "$MODPATH/scripts/soc_type.conf"
 
@@ -2069,6 +2091,66 @@ set_perm "$LOVE_AUTH_FILE" 0 0 0600
 ui_print "  [OK] 正版校验标记已烧录"
 ui_print ""
 
+# ── 平台配置裁剪（v5.8）──────────────────────────────────────
+# 用户要求「只保留对应处理器的配置」：把 scripts/platform 里不匹配的 conf 全部删掉，
+# 未收录平台再删掉 8E 专属数据目录，避免把 K90 的调度参数套到别的 SoC 上。
+_keep="${SOC_ID:-unknown}"
+_plat_dir="$MODPATH/scripts/platform"
+if [ -d "$_plat_dir" ]; then
+    for _pf in "$_plat_dir"/*.conf; do
+        [ -f "$_pf" ] || continue
+        [ "${_pf##*/}" = "${_keep}.conf" ] || rm -f "$_pf" 2>/dev/null
+    done
+fi
+# 线程调度规则目录同步裁剪：只保留与当前平台匹配的一套 applist
+_cfg_dir="$MODPATH/scripts/config"
+if [ -d "$_cfg_dir" ] && [ -n "${SOC_FOLDER}" ]; then
+    for _cd in "$_cfg_dir"/*/; do
+        [ -d "$_cd" ] || continue
+        _cn="${_cd%/}"
+        _cn="${_cn##*/}"
+        if [ "$_cn" = "${SOC_FOLDER}" ]; then
+            continue
+        fi
+        # "8E_new list" 是 8 Elite 的模板目录，仅 8E 保留
+        if [ "$_cn" = "8E_new list" ] && [ "${SOC_FOLDER}" = "8E" ]; then
+            continue
+        fi
+        rm -rf "$_cd" 2>/dev/null
+    done
+fi
+# Scene 配置只有 8 Elite 一套，其他平台不启用 Scene
+if [ "${SOC_FOLDER}" != "8E" ]; then
+    rm -rf "$MODPATH/scripts/scene/8E" 2>/dev/null
+    rm -f "$MODPATH/scripts/thermal/1/thermal-scene.conf" \
+          "$MODPATH/scripts/thermal/2/thermal-scene.conf" \
+          "$MODPATH/scripts/thermal/3/thermal-scene.conf" \
+          "$MODPATH/scripts/thermal/4/thermal-scene.conf" \
+          "$MODPATH/scripts/thermal/5/thermal-scene.conf" 2>/dev/null
+fi
+if [ "$_keep" = "unknown" ]; then
+    rm -rf "$MODPATH/scripts/config" "$MODPATH/scripts/scene/8E" 2>/dev/null
+fi
+# device.conf 是运行期唯一的平台真相：ctl.sh / WebUI / service.sh 都读它
+# Scene 配置只有 8 Elite 一套，其他平台明确标记不支持，避免界面显示可开但实际空转
+_scene_sup=0
+[ "${SOC_FOLDER}" = "8E" ] && _scene_sup=1
+mkdir -p /data/adb/LuciferNexus/config 2>/dev/null
+{
+    echo "SOC_ID=$_keep"
+    echo "SCENE_SUPPORT=$_scene_sup"
+    echo "SOC_NAME=${SOC_NAME:-未收录处理器}"
+    echo "SOC_MODEL=${SOC_MODEL_RAW:-}"
+    echo "SOC_CLUSTERS=${SOC_CLUSTERS:-}"
+    echo "DEEP_SUPPORT=${DEEP_SUPPORT:-0}"
+    echo "IS_XIAOMI=$IS_XIAOMI"
+    echo "BRAND=${DEVICE_BRAND:-}"
+    echo "MODEL=${DEVICE_MODEL:-}"
+    echo "MARKET=${MARKET_NAME:-}"
+    echo "HYPEROS=${HYPEROS_VERSION:-}"
+} > /data/adb/LuciferNexus/config/device.conf 2>/dev/null
+log_info "平台裁剪: 保留 ${_keep}.conf | IS_XIAOMI=$IS_XIAOMI | DEEP_SUPPORT=${DEEP_SUPPORT:-0}"
+
 ui_print "  ----------------------------"
 ui_print "  [>>] 安装总结"
 ui_print "  ----------------------------"
@@ -2085,8 +2167,9 @@ if [ -n "$FRIENDLY_NAME" ]; then
 elif [ -n "$DEVICE_BRAND" ] && [ -n "$DEVICE_MODEL" ]; then
     ui_print "  机型: $DEVICE_BRAND $DEVICE_MODEL"
 fi
-ui_print "  处理器: ${SOC_FOLDER:-8gen3}"
-[ -n "$SOC_CLUSTERS" ] && ui_print "  CPU架构: ${SOC_CLUSTERS}"
+ui_print "  处理器: ${SOC_NAME:-未收录} (${SOC_MODEL_RAW:-未知})"
+[ -n "$SOC_CLUSTERS" ] && ui_print "  CPU架构: ${SOC_CLUSTERS:-运行时探测}"
+ui_print "  调度规则: ${SOC_FOLDER:-未收录}"
 if [ -n "$SYSTEM_TYPE" ]; then
     ui_print "  系统: $SYSTEM_TYPE"
 fi

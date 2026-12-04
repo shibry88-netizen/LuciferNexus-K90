@@ -69,13 +69,40 @@ wait_sys_boot_completed() {
 # ── 原始参数快照 ──────────────────────────────────────────────
 # 在模块改动任何系统参数之前调用，且只记录一次（保留出厂状态）。
 # 供 WebUI「还原系统参数」使用。
+
+# 判断 thermal-normal.conf 是不是模块自己写进去的。
+# 背景：部分 ROM 出厂没有这个文件 —— 首次开机不生成 orig；模块写入后重启，
+# snapshot_save 看到文件存在，会把模块自己的配置错当"原厂配置"存下来，
+# 之后 restore 就把模块的宽松温控当厂商默认写回去（反向污染，关不掉）。
+thermal_conf_is_ours() {
+    local _tc="$1"
+    local _m
+    for _m in "$MODDIR"/scripts/thermal/*/thermal-scene.conf "$MODDIR"/scripts/thermal/t_bypass_1; do
+        [ -f "$_m" ] || continue
+        cmp -s "$_m" "$_tc" 2>/dev/null && return 0
+    done
+    return 1
+}
+
 snapshot_save() {
     mkdir -p "$BACKUP_DIR" 2>/dev/null || return 0
 
     # 温控配置原始文件
     local tconf="/data/vendor/thermal/config/thermal-normal.conf"
     if [ -f "$tconf" ] && [ ! -f "$BACKUP_DIR/thermal-normal.conf.orig" ]; then
-        cp -f "$tconf" "$BACKUP_DIR/thermal-normal.conf.orig" 2>/dev/null
+        if thermal_conf_is_ours "$tconf"; then
+            mkdir -p "$LOG_DIR" 2>/dev/null
+            echo "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO] 跳过温控快照：内容是模块自己写入的，不是原厂配置" \
+                >> "$LOG_DIR/service.log" 2>/dev/null
+        else
+            # 先写临时文件再改名，防止开机早期被杀留下半截 orig
+            if cp -f "$tconf" "$BACKUP_DIR/thermal-normal.conf.orig.tmp" 2>/dev/null &&
+               mv -f "$BACKUP_DIR/thermal-normal.conf.orig.tmp" "$BACKUP_DIR/thermal-normal.conf.orig" 2>/dev/null; then
+                :
+            else
+                rm -f "$BACKUP_DIR/thermal-normal.conf.orig.tmp" 2>/dev/null
+            fi
+        fi
     fi
 
     # governor / 频率：已存在则不再覆盖
@@ -304,6 +331,13 @@ start_cloud() {
 }
 
 start_gamefreq() {
+    # 未收录平台不写频：不同 SoC 的 OPP 表不同，套用会写到不存在的档位
+    local _deep=0
+    [ -f "$CONF_DIR/device.conf" ] && _deep=$(grep '^DEEP_SUPPORT=' "$CONF_DIR/device.conf" 2>/dev/null | head -n1 | cut -d'=' -f2)
+    if [ "$_deep" != "1" ]; then
+        nexus_log "service" "WARN" "当前平台未收录，跳过游戏定频写频"
+        return 0
+    fi
     local ctl="$MODDIR/scripts/freq/freq_ctl.sh"
     local watch="$MODDIR/scripts/freq/freq_watch.sh"
     [ -f "$ctl" ] && [ -f "$watch" ] || return 0
@@ -323,6 +357,10 @@ start_gamefreq() {
 }
 
 watchdog_gamefreq() {
+    # 与 start_gamefreq 同源判断：未收录平台一律不写频
+    local _deep=0
+    [ -f "$CONF_DIR/device.conf" ] && _deep=$(grep '^DEEP_SUPPORT=' "$CONF_DIR/device.conf" 2>/dev/null | head -n1 | cut -d'=' -f2)
+    [ "$_deep" = "1" ] || return 0
     local ctl="$MODDIR/scripts/freq/freq_ctl.sh"
     local watch="$MODDIR/scripts/freq/freq_watch.sh"
     [ -f "$ctl" ] && [ -f "$watch" ] || return 0
@@ -715,18 +753,27 @@ start_scene() {
             done
 
             # 清理目标目录中不属于当前配置源的多余 json（防止模式切换后残留旧配置继续生效）
+            # 不删除：这些可能是用户自己在 Scene 里调过的参数，移到 scene_stale/ 保留，
+            # 需要时能从那里取回（v5.9.1 审查 A-3：原实现直接 rm -f，用户配置不可恢复）
             local stale_cnt=0
+            local stale_dir="$DATA_DIR/scene_stale"
+            local stale_stamp=$(date '+%Y%m%d-%H%M%S')
             for dst_json in "$target_dir"/*.json; do
                 [ -f "$dst_json" ] || continue
                 local fname="${dst_json##*/}"
                 if [ ! -f "$scene_config_dir/$fname" ]; then
-                    rm -f "$dst_json" 2>/dev/null && {
+                    mkdir -p "$stale_dir" 2>/dev/null
+                    # sync_scene_config 会给拷入的 json 加 immutable，直接 mv 会 EPERM
+                    command -v chattr >/dev/null 2>&1 && chattr -i "$dst_json" 2>/dev/null
+                    if mv -f "$dst_json" "$stale_dir/${fname%.json}.$stale_stamp.$$.json" 2>/dev/null; then
                         stale_cnt=$((stale_cnt + 1))
-                        nexus_log "scene" "INFO" "已清理残留配置: $fname (不在当前配置源中)"
-                    }
+                        nexus_log "scene" "INFO" "已移出非当前配置: $fname → $stale_dir/"
+                    else
+                        nexus_log "scene" "WARN" "移出失败，保留原地未动: $fname"
+                    fi
                 fi
             done
-            [ "$stale_cnt" -gt 0 ] && nexus_log "scene" "OK" "共清理 $stale_cnt 个残留配置文件" || true
+            [ "$stale_cnt" -gt 0 ] && nexus_log "scene" "OK" "共移出 $stale_cnt 个非当前配置到 $stale_dir（可从该目录找回）" || true
 
             nexus_log "scene" "OK" "配置同步完成: 成功=$sync_ok (新增=$sync_new, 覆盖=$sync_overwrite), 失败=$sync_fail, 清理残留=$stale_cnt, 源文件总数=$src_total"
 
@@ -1039,14 +1086,15 @@ update_module_prop() {
         new_desc="$new_desc | 缓存感知PID: ${nexus-cache_pid}"
     fi
 
-    # 电池锁容状态
+    # 电池解容状态：读 battery_unlock.conf，与 WebUI / ctl 同源。
+    # 旧版读的是循环次数开关文件（该功能已于 v5.9.2 整块移除），文案与真实状态对不上。
     local bu_status=""
-    if [ -f "$MODDIR/scripts/battery/battery_unlock.sh" ]; then
-        bu_status="未启用"
-        if [ -f "$MODDIR/scripts/battery/battery_unlock_state" ]; then
-            local bu_val=$(cat "$MODDIR/scripts/battery/battery_unlock_state" 2>/dev/null)
-            [ "$bu_val" = "1" ] && bu_status="已启用"
+    if [ -f "$MODDIR/scripts/battery/baa_disable.sh" ]; then
+        local bu_en=0
+        if [ -f "$CONF_DIR/battery_unlock.conf" ]; then
+            bu_en=$(grep '^enabled=' "$CONF_DIR/battery_unlock.conf" 2>/dev/null | head -n1 | cut -d'=' -f2)
         fi
+        if [ "$bu_en" = "1" ]; then bu_status="已启用"; else bu_status="未启用"; fi
     fi
     [ -n "$bu_status" ] && new_desc="$new_desc | 电池解容: ${bu_status}"
 
@@ -1061,6 +1109,23 @@ update_module_prop() {
 }
 
 # ===================== 主流程 =====================
+
+# ===================== 电池解容（BAA 老化降压禁用）=====================
+# 危险功能：只在用户显式开启后才应用；非小米设备直接跳过。
+# 覆盖文件在磁盘上持久存在，重启后由 Magisk/KSU 挂载生效；
+# 这里只处理「已启用但覆盖丢失 / 服务被提前拉起」的兜底。
+apply_baa_unlock() {
+    local script="$MODDIR/scripts/battery/baa_disable.sh"
+    [ -f "$script" ] || return 0
+    local en=0
+    if [ -f "$CONF_DIR/battery_unlock.conf" ]; then
+        en=$(grep '^enabled=' "$CONF_DIR/battery_unlock.conf" 2>/dev/null | head -n1 | cut -d'=' -f2)
+    fi
+    [ "$en" = "1" ] || return 0
+    chmod 0755 "$script" 2>/dev/null
+    sh "$script" apply >/dev/null 2>&1
+    nexus_log "service" "WARN" "电池解容已应用（BAA 老化降压已禁用）"
+}
 
 start_charge() {
     local conf="$CONF_DIR/charge.conf"
@@ -1163,18 +1228,7 @@ main() {
         nexus_log "service" "INFO" "游戏三倍速状态文件不存在"
     fi
 
-    # 5. 电池锁容解除
-    if [ -f "$MODDIR/scripts/battery/battery_unlock.sh" ]; then
-        local bu_state=$(cat "$MODDIR/scripts/battery/battery_unlock_state" 2>/dev/null)
-        if [ "$bu_state" = "1" ]; then
-            nexus_log "service" "INFO" "电池锁容解除开始"
-            sh "$MODDIR/scripts/battery/battery_unlock.sh" >/dev/null 2>&1 &
-            local bu_result=$?
-            nexus_log "service" "OK" "电池锁容解除执行完成 (exit=$bu_result)"
-        else
-            nexus_log "service" "INFO" "电池锁容解除未启用 (state=${bu_state:-0})"
-        fi
-    fi
+    # 5. [已移除] 旧「循环次数修复」：写 fg 节点可能直通 NVM 不可逆，v5.9.2 起整块删除
 
     # 6. dex2oat 调优
     if ! is_feature_active dex2oat; then
@@ -1226,6 +1280,7 @@ main() {
     # 10. 游戏帧率解锁（和平精英等）
     start_gamefps
     start_charge
+    apply_baa_unlock
     start_gamefreq
     start_cloud
 

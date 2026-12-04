@@ -112,18 +112,28 @@ if [ "$sync_ret" -ne 0 ]; then
 fi
 
 # ---- 清理目标目录中不属于当前配置源的多余 json (防模式切换残留) ----
+# 移出而非删除：这些可能是用户自己在 Scene 里调过的参数，删了无法恢复。
+# 逻辑与 service.sh 同名段保持一致（WebUI 手动同步 / 开机自动同步两个入口）。
+DATA_DIR="${DATA_DIR:-/data/adb/LuciferNexus}"
+stale_dir="$DATA_DIR/scene_stale"
+stale_stamp=$(date '+%Y%m%d-%H%M%S')
 stale_cnt=0
 for dst_json in "$TARGET_DIR"/*.json; do
     [ -f "$dst_json" ] || continue
     fname="${dst_json##*/}"
     if [ ! -f "$scene_config_dir/$fname" ]; then
-        if rm -f "$dst_json" 2>/dev/null; then
+        mkdir -p "$stale_dir" 2>/dev/null
+        # sync_scene_config 会给拷入的 json 加 immutable，直接 mv 会 EPERM
+        command -v chattr >/dev/null 2>&1 && chattr -i "$dst_json" 2>/dev/null
+        if mv -f "$dst_json" "$stale_dir/${fname%.json}.$stale_stamp.$$.json" 2>/dev/null; then
             stale_cnt=$((stale_cnt + 1))
-            echo "已清理残留配置: $fname"
+            echo "已移出非当前配置: $fname → $stale_dir/"
+        else
+            echo "移出失败，保留原地未动: $fname"
         fi
     fi
 done
-[ "$stale_cnt" -gt 0 ] && echo "共清理 $stale_cnt 个残留配置文件" || echo "无残留配置"
+[ "$stale_cnt" -gt 0 ] && echo "共移出 $stale_cnt 个非当前配置到 $stale_dir (可从该目录找回)" || echo "无残留配置"
 
 echo "Scene 配置即时同步完成"
 exit 0

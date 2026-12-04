@@ -76,7 +76,9 @@ do_start() {
         rm -rf /data/system/display_features_cache 2>/dev/null
         rm -rf /data/system/device_features_cache 2>/dev/null
         rm -f /data/system/package_cache/* 2>/dev/null
-        rm -rf /data/dalvik-cache/arm64/* 2>/dev/null
+        # 不清 /data/dalvik-cache：本功能覆盖的是 RRO 资源包（只有 resources.arsc，
+        # 无 classes.dex），dalvik 里没有它的产物，清了收益为零，只会触发全量
+        # dex2oat 重编译（8E 上 3~8 分钟满载 + 1~3GB 写入）。v5.9.2 移除。
         killall feature_manager 2>/dev/null
         echo "OK: 青山护眼已启用 (建议重启设备以完整生效 Overlay)"
     else

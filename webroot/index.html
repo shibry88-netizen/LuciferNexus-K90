@@ -11,6 +11,22 @@
 </head>
 <body>
 
+<!-- ══════════ 开屏动画（约 3 秒，可被 reduced-motion 缩短）══════════ -->
+<div class="splash" id="splash" role="status" aria-live="polite">
+  <div class="splash-glow" aria-hidden="true"></div>
+  <div class="splash-inner">
+    <div class="splash-mark">
+      <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <path d="M12 2.6 21 7v10l-9 4.4L3 17V7l9-4.4Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/>
+        <path d="M12 8.2 16.4 10.6v4.8L12 17.8 7.6 15.4v-4.8L12 8.2Z" fill="currentColor" opacity=".3"/>
+      </svg>
+    </div>
+    <div class="splash-brand">LuciferNexus</div>
+    <p class="splash-hello" id="splash-hello">欢迎尊贵的用户使用本模块</p>
+    <div class="splash-bar"><i></i></div>
+  </div>
+</div>
+
 <div class="bg-layer" aria-hidden="true"></div>
 <div class="hud-frame" aria-hidden="true"></div>
 
@@ -341,5 +357,6 @@
 </div>
 
 <div class="toast" id="toast"></div>
+<div class="modal-root" id="modal-root" aria-hidden="true"></div>
 </body>
 </html>

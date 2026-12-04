@@ -86,6 +86,23 @@ fi
 
 LOG_DIR="$MODDIR/log"
 MVT_SCRIPT="$MODDIR/scripts/thermal/mvt_thermal.sh"
+BAA_SCRIPT="$MODDIR/scripts/battery/baa_disable.sh"
+DEV_CONF="$CONF_DIR/device.conf"
+
+# ── 小米专属功能门禁（shell 层硬拦截，WebUI 只是第一道）──
+is_xiaomi_dev() {
+    local v=""
+    [ -f "$DEV_CONF" ] && v=$(grep '^IS_XIAOMI=' "$DEV_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2)
+    if [ -z "$v" ]; then
+        case "$(getprop ro.product.brand 2>/dev/null)" in
+            Xiaomi|Redmi|POCO|xiaomi|redmi|poco) v=1 ;;
+        esac
+        [ -n "$(getprop ro.miui.ui.version.name 2>/dev/null)" ] && v=1
+        [ -n "$(getprop ro.mi.os.version.name 2>/dev/null)" ] && v=1
+    fi
+    [ "$v" = "1" ]
+}
+XIAOMI_ONLY_FEATURES="batteryunlock cloudcontrol"
 
 # ── 日志 ──
 log() {
@@ -166,7 +183,28 @@ do_status() {
     fi
     echo "EBPF:$avail:$on"
 
+    # 平台真相优先读安装期落盘的 device.conf，缺失时回退 getprop
+    local _sid _snm _deep _xm
+    _sid=""; _snm=""; _deep="0"; _xm="0"
+    if [ -f "$DEV_CONF" ]; then
+        _sid=$(grep '^SOC_ID=' "$DEV_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2)
+        _snm=$(grep '^SOC_NAME=' "$DEV_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2-)
+        _deep=$(grep '^DEEP_SUPPORT=' "$DEV_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2)
+        _xm=$(grep '^IS_XIAOMI=' "$DEV_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2)
+    fi
+    [ -z "$_deep" ] && _deep=0
+    is_xiaomi_dev && _xm=1 || _xm=0
     echo "SOC:$(getprop ro.soc.model 2>/dev/null)"
+    echo "SOC_ID:${_sid:-unknown}"
+    echo "SOC_NAME:${_snm:-}"
+    echo "DEEP_SUPPORT:${_deep:-0}"
+    echo "SCENE_SUPPORT:$(grep '^SCENE_SUPPORT=' "$DEV_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2)"
+    # 本机是否有 BAA 服务：没有就说明不存在老化降压，解容无需开启
+    local _baa=0
+    [ -e /vendor/bin/hw/battantiaging-service ] && _baa=1
+    [ -e /vendor/bin/hw/batteryantiaging-service ] && _baa=1
+    echo "BAA_SUPPORT:$_baa"
+    echo "IS_XIAOMI:${_xm:-0}"
     echo "BRAND:$(getprop ro.product.brand 2>/dev/null)"
     echo "MODEL:$(getprop ro.product.model 2>/dev/null)"
     echo "MARKET:$(getprop ro.product.marketname 2>/dev/null)"
@@ -768,6 +806,7 @@ declare_feature() {
         dex2oat) echo "dex2oat 微调|scripts/dex2oat||" ;;
         vulkan)  echo "Vulkan 渲染|scripts/vulkan||" ;;
         webui)   echo "WebUI 界面|webroot||" ;;
+        batteryunlock) echo "电池解容|scripts/battery/baa_disable.sh||" ;;
         *)       return 1 ;;
     esac
 }
@@ -810,6 +849,14 @@ do_feat_list() {
     [ -f "$cc" ] && cv=$(grep '^freeze=' "$cc" 2>/dev/null | cut -d'=' -f2)
     [ -z "$cv" ] && cv=0
     [ "$cv" = "1" ] && echo "cloudcontrol=enabled" || echo "cloudcontrol=disabled"
+    # 电池解容：独立配置，默认关闭（危险功能，必须显式开启）
+    local bc="$CONF_DIR/battery_unlock.conf"
+    local bv=0
+    if [ -f "$bc" ]; then
+        bv=$(grep '^enabled=' "$bc" 2>/dev/null | head -n1 | cut -d'=' -f2)
+    fi
+    [ -z "$bv" ] && bv=0
+    [ "$bv" = "1" ] && echo "batteryunlock=enabled" || echo "batteryunlock=disabled"
 }
 
 do_feat() {
@@ -818,6 +865,13 @@ do_feat() {
         ''|feature|list) do_feat_list; return 0 ;;
     esac
     case "$op" in on|enable) op=enable ;; off|disable) op=disable ;; *) echo "ERR:操作"; return 1 ;; esac
+
+    # 小米专属功能：非小米设备一律拒绝，即使直接调 ctl 也不放行
+    case " $XIAOMI_ONLY_FEATURES " in
+        *" $fid "*)
+            if ! is_xiaomi_dev; then echo "ERR:XIAOMI_ONLY"; return 1; fi
+            ;;
+    esac
 
     if [ "$op" = "enable" ]; then
         set_feature_state "$fid" enabled
@@ -828,6 +882,23 @@ do_feat() {
             scene)   echo "OK:Scene 已启用，需重启模块生效" ;;
             gamefreq) do_freq freq set enabled 1 >/dev/null 2>&1; echo "OK:游戏定频已启用" ;;
             cloudcontrol) do_cloud cloud freeze on >/dev/null 2>&1; echo "OK:云控已冻结（需重启 Joyose 生效）" ;;
+            batteryunlock)
+                [ -f "$BAA_SCRIPT" ] || { echo "ERR:脚本缺失"; return 1; }
+                chmod 0755 "$BAA_SCRIPT" 2>/dev/null
+                # 解容是「禁用 BAA 老化降压」：失败必须回滚状态，
+                # 否则界面显示已启用、实际服务还在跑。
+                _br=$(sh "$BAA_SCRIPT" on 2>&1)
+                case "$_br" in
+                    OK:*)
+                        set_feature_state "$fid" enabled
+                        echo "OK:电池解容已启用"
+                        ;;
+                    *)
+                        set_feature_state "$fid" disabled
+                        echo "$_br"
+                        return 1
+                        ;;
+                esac ;;
             *)       echo "OK:已启用" ;;
         esac
     else
@@ -839,10 +910,38 @@ do_feat() {
             scene)   echo "OK:Scene 已停用，需重启模块生效" ;;
             gamefreq) do_freq freq set enabled 0 >/dev/null 2>&1; echo "OK:游戏定频已停用" ;;
             cloudcontrol) do_cloud cloud freeze off >/dev/null 2>&1; echo "OK:云控已恢复" ;;
+            batteryunlock)
+                # 不吞返回码：数据还原失败时不能报"已关闭"了事，
+                # 用户需要知道备份还在、可以手动恢复。
+                if [ -f "$BAA_SCRIPT" ]; then
+                    _bo=$(sh "$BAA_SCRIPT" off 2>&1 | tail -n1)
+                    case "$_bo" in
+                        OK:off)           echo "OK:电池解容已关闭" ;;
+                        ERR:RESTORE_FAIL) echo "ERR:解容已关闭，但学习数据还原失败（备份保留，可手动恢复）" ;;
+                        *)                echo "ERR:解容关闭异常${_bo:+（$_bo）}" ;;
+                    esac
+                else
+                    echo "ERR:脚本缺失"
+                fi ;;
             *)       echo "OK:已停用" ;;
         esac
     fi
     log service INFO "功能 ${fid} -> ${op}"
+}
+
+# ── 电池解容（BAA 老化降压禁用）──
+do_batteryunlock() {
+    [ -f "$BAA_SCRIPT" ] || { echo "ERR:脚本缺失"; return 1; }
+    is_xiaomi_dev || { echo "ERR:XIAOMI_ONLY"; return 1; }
+    case "$2" in
+        status) sh "$BAA_SCRIPT" status ;;
+        on)     sh "$BAA_SCRIPT" on ;;
+        off)    sh "$BAA_SCRIPT" off ;;
+        apply)  sh "$BAA_SCRIPT" apply ;;
+        backup) sh "$BAA_SCRIPT" backup ;;
+        restore) sh "$BAA_SCRIPT" restore ;;
+        *)      echo "ERR:用法 status|on|off|apply|backup|restore" ;;
+    esac
 }
 
 # ── 日志 ──
@@ -896,11 +995,14 @@ do_restore() {
     fi
 
     local n=0 line tag name gov mn mx base
+    local thermal_ok=1    # 没有 .orig 时视为不适用
 
     # 1) 温控配置文件
     if [ -f "$BACKUP_DIR/thermal-normal.conf.orig" ]; then
+        thermal_ok=0
         if mkdir -p /data/vendor/thermal/config 2>/dev/null &&
            cp -f "$BACKUP_DIR/thermal-normal.conf.orig" /data/vendor/thermal/config/thermal-normal.conf 2>/dev/null; then
+            thermal_ok=1
             n=$((n + 1))
         fi
     fi
@@ -924,6 +1026,14 @@ do_restore() {
                     ;;
             esac
         done < "$SNAPSHOT"
+    fi
+
+    # 温控是唯一不可逆项：orig 存在却没写回去，必须报失败。
+    # 否则调用方（卸载流程）会当作已还原，把唯一的 .orig 快照删掉。
+    if [ "$thermal_ok" != "1" ]; then
+        log service ERR "温控配置还原失败：orig 存在但未写回"
+        echo "ERR:thermal_restore_failed"
+        return 1
     fi
 
     log service INFO "还原原始参数，生效 ${n} 项"
@@ -1234,6 +1344,7 @@ case "$1" in
     gamefps)     do_gamefps "$@" ;;
     freq)        do_freq "$@" ;;
     cloud)       do_cloud "$@" ;;
+    batteryunlock) do_batteryunlock "$@" ;;
     reboot)      do_reboot ;;
     bugreport)   do_bugreport ;;
     paths)       do_paths ;;

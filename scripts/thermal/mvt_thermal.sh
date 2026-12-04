@@ -20,6 +20,9 @@ WALL_BYPASS_FILE="$MODDIR/mvt_wall_bypass"
 DATA_DIR="/data/adb/LuciferNexus"
 FREQ_OWNER_FILE="$DATA_DIR/state/freq_owner"
 FREQ_CAP_FILE="$DATA_DIR/state/freq_cap.conf"
+# 原始温控配置快照（与 service.sh / ctl.sh 共用同一份 backup 目录）
+BACKUP_DIR="$DATA_DIR/backup"
+THERMAL_ORIG="$BACKUP_DIR/thermal-normal.conf.orig"
 
 # 返回定频守护 PID；没有或不存活返回空
 freq_owner_pid() {
@@ -68,9 +71,31 @@ send_mvt_notify() {
         cmd notification post "LuciferNexus" "$tag" "$title" "$text" >/dev/null 2>&1 || true
 }
 
+# 平台温度墙：安装期只保留当前平台的 conf，用它覆盖全局默认值。
+# 不同 SoC 发热差异大（888 与 8 Elite 不是一个量级），统一 48/46/44
+# 对老平台等于没有温控。读不到就退回全局配置。
+PLATFORM_WALL=""
+_load_platform_wall() {
+    local sid="" pf="" w=""
+    if [ -f "$DATA_DIR/config/device.conf" ]; then
+        sid=$(grep '^SOC_ID=' "$DATA_DIR/config/device.conf" 2>/dev/null | head -n1 | cut -d'=' -f2)
+    fi
+    [ -n "$sid" ] || return 0
+    pf="$MODDIR/scripts/platform/${sid}.conf"
+    [ -f "$pf" ] || return 0
+    w=$(grep '^THERMAL_WALL=' "$pf" 2>/dev/null | head -n1 | cut -d'=' -f2-)
+    [ -n "$w" ] && PLATFORM_WALL="$w"
+}
+_load_platform_wall
+
 read_config() {
     local key="$1"
     local default="$2"
+    # 平台温度墙优先于全局默认
+    if [ "$key" = "thermal_temp_wall" ] && [ -n "$PLATFORM_WALL" ]; then
+        echo "$PLATFORM_WALL"
+        return
+    fi
     if [ -f "$CONFIG_FILE" ]; then
         local value=$(grep "^${key}=" "$CONFIG_FILE" 2>/dev/null | head -1 | cut -d'=' -f2-)
         if [ -n "$value" ]; then
@@ -298,6 +323,7 @@ apply_profile() {
         mkdir -p "$THERMAL_DIR" 2>/dev/null
         chown -R root:system "$THERMAL_DIR" 2>/dev/null
         chcon -R u:object_r:thermal_data_file:s0 "$THERMAL_DIR" 2>/dev/null
+        thermal_snapshot
         cp -f "$SCRIPT_DIR/$dir/thermal-scene.conf" "$THERMAL_DIR/thermal-normal.conf" 2>/dev/null
     fi
 
@@ -321,6 +347,7 @@ apply_thermal() {
         local prof=$(current_profile)
         # 旁路场景仍走专用温控文件，但保留档位的 CPU/GPU 上限与温度墙
         if [ "$scene" = "bypass" ] && [ -f "$SCRIPT_DIR/t_bypass_1" ]; then
+            thermal_snapshot
             cp -f "$SCRIPT_DIR/t_bypass_1" "$THERMAL_DIR/thermal-normal.conf" 2>/dev/null
             apply_cpu_limits "$prof"
             apply_gpu_limits "$prof"
@@ -391,6 +418,7 @@ apply_thermal() {
     fi
 
     if [ -f "$thermal_file" ]; then
+        thermal_snapshot
         cp -f "$thermal_file" "$THERMAL_DIR/thermal-normal.conf" 2>/dev/null
         mvt_log "INFO 应用温控: 档位$level 场景:$scene 文件:$(basename "$thermal_file")"
     else
@@ -460,6 +488,7 @@ apply_custom_thermal() {
     local scene="$1"
     # 先写入最宽松档（目录1）解除厂商默认严格温控，作为自定义基础
     if [ -f "$SCRIPT_DIR/1/thermal-scene.conf" ]; then
+        thermal_snapshot
         cp -f "$SCRIPT_DIR/1/thermal-scene.conf" "$THERMAL_DIR/thermal-normal.conf" 2>/dev/null
     fi
 
@@ -475,12 +504,64 @@ apply_custom_thermal() {
     mvt_log "INFO 应用自定义温控(温度墙): 温度墙${temp_wall}℃ 场景:$scene"
 }
 
+# 判断 thermal-normal.conf 是不是模块自己写进去的。
+# 某些 ROM 出厂没有这个文件：首次开机 service 的 snapshot_save 看不到它，
+# 模块写入后（开机即充电 / 旁路 / 游戏场景第一轮就会 apply），本脚本会在
+# restore_default_thermal 之前先调 thermal_snapshot，把模块自己的配置
+# 错当"原厂配置"存成 orig。之后 restore/卸载会把它写回去 —— 反向污染。
+thermal_conf_is_ours() {
+    _tc="$1"
+    for _m in "$SCRIPT_DIR"/*/thermal-scene.conf "$SCRIPT_DIR"/t_bypass_1; do
+        [ -f "$_m" ] || continue
+        cmp -s "$_m" "$_tc" 2>/dev/null && return 0
+    done
+    return 1
+}
+
+# 覆盖 thermal-normal.conf 之前先留一份原文件，只留一次。
+# service.sh 的 snapshot_save 也会做同样的事（开机早期），此处兜底：
+# 万一快照没跑成（用户直接调本脚本、或 service 阶段异常），覆盖前仍有一道保险。
+thermal_snapshot() {
+    [ -f "$THERMAL_ORIG" ] && return 0
+    [ -f "$THERMAL_DIR/thermal-normal.conf" ] || return 0
+    # 内容就是模块自带的某个档位配置 → 不是原厂，不能当快照存
+    if thermal_conf_is_ours "$THERMAL_DIR/thermal-normal.conf"; then
+        mvt_log "INFO 跳过温控快照：内容是模块自己写入的，不是原厂配置"
+        return 0
+    fi
+    mkdir -p "$BACKUP_DIR" 2>/dev/null || return 1
+    # 先写临时文件再改名，防止 cp 中途被杀留下半截 orig 被当成原样
+    if cp -f "$THERMAL_DIR/thermal-normal.conf" "$THERMAL_ORIG.tmp" 2>/dev/null &&
+       mv -f "$THERMAL_ORIG.tmp" "$THERMAL_ORIG" 2>/dev/null; then
+        mvt_log "INFO 已快照原始温控配置 → $THERMAL_ORIG"
+        return 0
+    fi
+    rm -f "$THERMAL_ORIG.tmp" 2>/dev/null
+    mvt_log "WARN 原始温控配置快照失败，仍继续（覆盖后原文件将不可恢复）"
+    return 1
+}
+
 restore_default_thermal() {
-    if [ -d "$THERMAL_DIR" ]; then
-        if [ -f "$THERMAL_DIR/thermal-normal.conf" ]; then
-            rm -f "$THERMAL_DIR/thermal-normal.conf" 2>/dev/null
-            mvt_log "INFO 恢复默认温控"
+    # 有快照 → 还原原文件（不是删）。删掉只会回落到 /vendor/etc 的出厂配置，
+    # 但原主（用户/其他温控模块）放在这里的自定义配置就永久丢了。
+    if [ -f "$THERMAL_ORIG" ]; then
+        # 已经是原样就不重复写盘：本函数在主循环里每 3 秒可能被调用一次
+        if [ -f "$THERMAL_DIR/thermal-normal.conf" ] &&
+           cmp -s "$THERMAL_ORIG" "$THERMAL_DIR/thermal-normal.conf" 2>/dev/null; then
+            return 0
         fi
+        mkdir -p "$THERMAL_DIR" 2>/dev/null
+        if cp -f "$THERMAL_ORIG" "$THERMAL_DIR/thermal-normal.conf" 2>/dev/null; then
+            mvt_log "INFO 已从快照还原原始温控配置"
+            return 0
+        fi
+        mvt_log "WARN 快照还原失败，保留当前配置不动（快照仍在 $THERMAL_ORIG）"
+        return 1
+    fi
+    # 无快照 = 原本就没有这个文件，移除模块写入的即回到系统默认
+    if [ -f "$THERMAL_DIR/thermal-normal.conf" ]; then
+        rm -f "$THERMAL_DIR/thermal-normal.conf" 2>/dev/null
+        mvt_log "INFO 恢复默认温控（无原始快照，移除模块写入的配置）"
     fi
 }
 
@@ -702,6 +783,7 @@ enable_bypass() {
     chcon -R u:object_r:thermal_data_file:s0 "$THERMAL_DIR" 2>/dev/null
     local bypass_file="$SCRIPT_DIR/t_bypass_1"
     if [ -f "$bypass_file" ]; then
+        thermal_snapshot
         cp -f "$bypass_file" "$THERMAL_DIR/thermal-normal.conf" 2>/dev/null
         mvt_log "OK" "旁路供电已开启"
     fi
