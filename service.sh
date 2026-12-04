@@ -330,10 +330,48 @@ start_cloud() {
     fi
 }
 
+# 平台是否允许写频（0/1）。
+# device.conf 只是安装期缓存，platform conf 才是硬件能力声明。
+# 缓存缺失、字段为空、或写着 0，但 platform 目录里确实有当前平台的声明 → 以声明为准。
+# 这条兜底是为真机事故加的：K90 上 device.conf 落成了 DEEP_SUPPORT=0，
+# 识别明明成功（SOC_ID=sm8750），却导致游戏定频静默不启动、界面还显示"平台未收录"。
+platform_deep() {
+    local _pd _psid _pp _pcnt _pv
+    _pd=$(grep '^DEEP_SUPPORT=' "$CONF_DIR/device.conf" 2>/dev/null | head -n1 | cut -d'=' -f2)
+    if [ "$_pd" != "1" ]; then
+        # 先确定「当前是哪个平台」：device.conf 优先，缺失时回落 getprop
+        # （RO 上 ro.soc.model 可能带 -AB 之类后缀，剥掉再拼文件名）。
+        _psid=$(grep '^SOC_ID=' "$CONF_DIR/device.conf" 2>/dev/null | head -n1 | cut -d'=' -f2)
+        if [ -z "$_psid" ] || [ "$_psid" = "unknown" ]; then
+            _psid=$(getprop ro.soc.model 2>/dev/null | tr 'A-Z' 'a-z')
+            _psid="${_psid%%-*}"
+        fi
+        _pp=""
+        if [ -n "$_psid" ] && [ "$_psid" != "unknown" ]; then
+            _pp="$MODDIR/scripts/platform/${_psid}.conf"
+            if [ ! -f "$_pp" ]; then
+                # 只在目录恰好剩一份时才兜底。多份时 head -1 会取到别的平台，
+                # 等于把未知设备误判成"可写频"，会往不存在的 OPP 档位写。
+                _pcnt=$(ls "$MODDIR"/scripts/platform/*.conf 2>/dev/null | wc -l)
+                if [ "$_pcnt" = "1" ]; then
+                    _pp=$(ls "$MODDIR"/scripts/platform/*.conf 2>/dev/null | head -n1)
+                else
+                    _pp=""
+                fi
+            fi
+        fi
+        if [ -n "$_pp" ] && [ -f "$_pp" ]; then
+            _pv=$(grep '^DEEP_SUPPORT=' "$_pp" 2>/dev/null | head -n1 | cut -d'=' -f2)
+            case "$_pv" in 0|1) _pd="$_pv" ;; esac
+        fi
+    fi
+    printf '%s' "${_pd:-0}"
+}
+
 start_gamefreq() {
     # 未收录平台不写频：不同 SoC 的 OPP 表不同，套用会写到不存在的档位
-    local _deep=0
-    [ -f "$CONF_DIR/device.conf" ] && _deep=$(grep '^DEEP_SUPPORT=' "$CONF_DIR/device.conf" 2>/dev/null | head -n1 | cut -d'=' -f2)
+    local _deep
+    _deep=$(platform_deep)
     if [ "$_deep" != "1" ]; then
         nexus_log "service" "WARN" "当前平台未收录，跳过游戏定频写频"
         return 0
@@ -358,8 +396,8 @@ start_gamefreq() {
 
 watchdog_gamefreq() {
     # 与 start_gamefreq 同源判断：未收录平台一律不写频
-    local _deep=0
-    [ -f "$CONF_DIR/device.conf" ] && _deep=$(grep '^DEEP_SUPPORT=' "$CONF_DIR/device.conf" 2>/dev/null | head -n1 | cut -d'=' -f2)
+    local _deep
+    _deep=$(platform_deep)
     [ "$_deep" = "1" ] || return 0
     local ctl="$MODDIR/scripts/freq/freq_ctl.sh"
     local watch="$MODDIR/scripts/freq/freq_watch.sh"

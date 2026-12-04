@@ -58,8 +58,16 @@ LOG_FILE="$MODDIR/log/battery_unlock.log"
 VROOT="${VENDOR_ROOT:-}"
 BAA_DIR="${BAA_DATA_DIR:-/data/vendor/batteryantiaging}"
 
-BAA_BINS="$VROOT/vendor/bin/hw/battantiaging-service $VROOT/vendor/bin/hw/batteryantiaging-service"
-BAA_RCS="$VROOT/vendor/etc/init/battantiaging-service.rc $VROOT/vendor/etc/init/batteryantiaging-service.rc"
+# 服务名随 ROM 版本变化，绝不能写死。
+# K90 (HyperOS 4.0 / SM8750) 实测为 vendor.xiaomi.hardware.batteryantiaging-service；
+# 早期米系 ROM 用短名 batteryantiaging-service / battantiaging-service。
+# 三个候选全部列出，按存在性匹配：谁在就覆盖谁，不在的跳过。
+BAA_BINS="$VROOT/vendor/bin/hw/vendor.xiaomi.hardware.batteryantiaging-service
+$VROOT/vendor/bin/hw/batteryantiaging-service
+$VROOT/vendor/bin/hw/battantiaging-service"
+BAA_RCS="$VROOT/vendor/etc/init/vendor.xiaomi.hardware.batteryantiaging-service.rc
+$VROOT/vendor/etc/init/batteryantiaging-service.rc
+$VROOT/vendor/etc/init/battantiaging-service.rc"
 
 mkdir -p "$CONF_DIR" "$BACKUP_DIR" 2>/dev/null
 
@@ -131,16 +139,27 @@ baa_rc() {
 }
 
 # 运行中的 BAA 进程 PID（可能多个）
+#
+# 不用 pgrep -f 裸匹配服务名：命令行里只要出现这个词（grep、编辑器、
+# 调用本脚本的 shell），就会被当成 BAA 进程 kill 掉——实测能把调用方一起杀掉。
+# 改成遍历 /proc，只认 cmdline 以 /vendor/bin/hw/（或 /system/bin/）开头、
+# 且名字里含 antiaging 的进程；再排除自身与父进程。
 baa_pids() {
-    _out=""
-    for _p in $(pidof battantiaging-service 2>/dev/null) \
-              $(pidof batteryantiaging-service 2>/dev/null) \
-              $(pgrep -f "battantiaging" 2>/dev/null); do
-        case " $_out " in *" $_p "*) continue ;; esac
-        case "$_p" in ''|*[!0-9]*) continue ;; esac
-        _out="$_out $_p"
+    _bpout=""
+    for _bpdir in /proc/[0-9]*; do
+        _bpid=${_bpdir#/proc/}
+        case "$_bpid" in ''|*[!0-9]*) continue ;; esac
+        [ "$_bpid" = "$$" ] && continue
+        [ "$_bpid" = "$PPID" ] && continue
+        _bpcl=$(tr '\0' ' ' < "$_bpdir/cmdline" 2>/dev/null)
+        case "$_bpcl" in
+            /vendor/bin/hw/*batteryantiaging*|/vendor/bin/hw/*battantiaging*|\
+            /system/bin/*batteryantiaging*|/system/bin/*battantiaging*)
+                case " $_bpout " in *" $_bpid "*) continue ;; esac
+                _bpout="$_bpout $_bpid" ;;
+        esac
     done
-    printf '%s' "${_out# }"
+    printf '%s' "${_bpout# }"
 }
 
 # 模块内用于覆盖的空文件路径（对应 vendor 相对路径）
@@ -239,22 +258,30 @@ do_on() {
         return 1
     fi
 
-    # 1) 空文件覆盖二进制与 init rc：重启后由 Magisk/KSU 挂载生效
-    _rel="${_bin#$VROOT}"
-    ov_make "$_rel" || { echo "ERR:OVERRIDE_FAIL"; return 1; }
+    # 1) 空文件覆盖「所有存在」的二进制与 init rc：重启后由 Magisk/KSU 挂载生效。
+    #    只覆盖第一个会让多命名共存的 ROM（如 K90 同时存在 vendor.xiaomi.hardware.*
+    #    与短名）漏掉真正被 init 拉起的那个，功能看起来开了实际没挡住。
+    _made=""
+    for _b in $BAA_BINS; do
+        [ -e "$_b" ] || continue
+        _r="${_b#$VROOT}"
+        ov_make "$_r" && _made="$_made $_r"
+    done
+    [ -n "$_made" ] || { echo "ERR:OVERRIDE_FAIL"; return 1; }
 
-    _rc=$(baa_rc)
-    if [ -n "$_rc" ]; then
-        _relr="${_rc#$VROOT}"
-        ov_make "$_relr"
-    fi
+    for _rcp in $BAA_RCS; do
+        [ -e "$_rcp" ] || continue
+        _r="${_rcp#$VROOT}"
+        ov_make "$_r" && _made="$_made $_r"
+    done
 
     # 2) 先确认备份成功，再清空学习数据。
     #    备份失败就中止：宁可解容不生效，也不能把原厂参数删了没法回滚。
     if ! do_backup; then
-        # 回滚已建的覆盖，避免"备份失败但 BAA 已被挡住"的半吊子状态
-        ov_drop "$_rel"
-        [ -n "$_rc" ] && ov_drop "${_rc#$VROOT}"
+        # 回滚已建的全部覆盖，避免"备份失败但 BAA 已被挡住"的半吊子状态
+        for _r in $_made; do
+            ov_drop "$_r"
+        done
         echo "ERR:BACKUP_FAIL"
         return 1
     fi
@@ -280,7 +307,7 @@ do_on() {
     resetprop --delete persist.vendor.batteryantiaging 2>/dev/null
 
     conf_set enabled 1
-    log "WARN 已启用解容：覆盖 $_rel，结束进程 ${_pids:-无}"
+    log "WARN 已启用解容：覆盖${_made}，结束进程 ${_pids:-无}"
 
     if [ -n "$(baa_pids)" ]; then
         echo "OK:on:partial"
@@ -334,11 +361,22 @@ do_apply() {
     _bin=$(baa_bin)
     [ -n "$_bin" ] || return 0
 
-    _rel="${_bin#$VROOT}"
-    if ! ov_exists "$_rel"; then
-        ov_make "$_rel"
-        log "WARN 覆盖文件缺失，已重建：$_rel"
-    fi
+    # 与 do_on 一致：逐个检查所有存在的二进制/rc，缺哪个补哪个。
+    # 只补第一个会导致「主二进制覆盖在、rc 覆盖丢了」这类半失效状态查不出来。
+    for _b in $BAA_BINS; do
+        [ -e "$_b" ] || continue
+        _rel="${_b#$VROOT}"
+        if ! ov_exists "$_rel"; then
+            ov_make "$_rel" && log "WARN 覆盖文件缺失，已重建：$_rel"
+        fi
+    done
+    for _rcp in $BAA_RCS; do
+        [ -e "$_rcp" ] || continue
+        _rel="${_rcp#$VROOT}"
+        if ! ov_exists "$_rel"; then
+            ov_make "$_rel" && log "WARN 覆盖文件缺失，已重建：$_rel"
+        fi
+    done
 
     # 兜底杀一次：覆盖生效前 init 可能已拉起
     _pids=$(baa_pids)

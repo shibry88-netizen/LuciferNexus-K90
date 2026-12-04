@@ -749,7 +749,7 @@
 
       var note;
       if (!xiaomi) note = '当前设备不是小米/红米/POCO，本功能在 shell 层已硬禁用。';
-      else if (!sup) note = '本机没有部署 battantiaging-service，不存在老化降压，无需解容。';
+      else if (!sup) note = '本机没有部署 BAA 抗老化服务，不存在老化降压，无需解容。';
       else if (!on) note = '开启后会在下次开机阻止 BAA 启动，充电截止电压回到出厂未降压值。';
       else if (act) note = 'BAA 已停止且覆盖文件就位，当前处于解容状态。';
       else note = '覆盖文件已创建，但服务仍在运行。重启后才会彻底阻断。';
@@ -770,7 +770,7 @@
           specRow('程序路径', m.BIN || '--'),
           note) +
         cardHtml('原理',
-          '<div class="dcard-note">小米的 battantiaging-service 会在循环次数上升、SOH 下降后，按预置策略下调充电截止电压（FvDown）。这就是「标称 7100mAh、系统只认 6800mAh」的来源。' +
+          '<div class="dcard-note">小米的 BAA 抗老化服务会在循环次数上升、SOH 下降后，按预置策略下调充电截止电压（FvDown）。这就是「标称 7100mAh、系统只认 6800mAh」的来源。' +
           '本功能让该服务不再启动，充电电压回到出厂未降压值。</div>' +
           '<div class="row-hint">它不会让衰减的电芯变新，只释放被策略压住的那部分。电池真实 SOH 不变。</div>') +
         cardHtml('动作', actRow);

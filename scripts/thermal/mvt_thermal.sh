@@ -76,13 +76,28 @@ send_mvt_notify() {
 # 对老平台等于没有温控。读不到就退回全局配置。
 PLATFORM_WALL=""
 _load_platform_wall() {
-    local sid="" pf="" w=""
+    local sid="" pf="" w="" pcnt=""
     if [ -f "$DATA_DIR/config/device.conf" ]; then
         sid=$(grep '^SOC_ID=' "$DATA_DIR/config/device.conf" 2>/dev/null | head -n1 | cut -d'=' -f2)
     fi
-    [ -n "$sid" ] || return 0
+    # 与 ctl.sh / service.sh 同一套规则：device.conf 不可信时回落 getprop。
+    # 温度墙按平台差异很大（888 是 44/44/42/40/38/36，全局默认是 48/48/46/44/42/40），
+    # 读不到就退回全局，等于让老平台高 4℃ 运行。
+    if [ -z "$sid" ] || [ "$sid" = "unknown" ]; then
+        sid=$(getprop ro.soc.model 2>/dev/null | tr 'A-Z' 'a-z')
+        sid="${sid%%-*}"
+    fi
+    [ -n "$sid" ] && [ "$sid" != "unknown" ] || return 0
     pf="$MODDIR/scripts/platform/${sid}.conf"
-    [ -f "$pf" ] || return 0
+    if [ ! -f "$pf" ]; then
+        # 只在目录恰好剩一份时兜底，多份时 head -1 会取到别的平台。
+        pcnt=$(ls "$MODDIR"/scripts/platform/*.conf 2>/dev/null | wc -l)
+        if [ "$pcnt" = "1" ]; then
+            pf=$(ls "$MODDIR"/scripts/platform/*.conf 2>/dev/null | head -n1)
+        else
+            return 0
+        fi
+    fi
     w=$(grep '^THERMAL_WALL=' "$pf" 2>/dev/null | head -n1 | cut -d'=' -f2-)
     [ -n "$w" ] && PLATFORM_WALL="$w"
 }

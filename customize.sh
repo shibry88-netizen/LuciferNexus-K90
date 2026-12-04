@@ -48,6 +48,11 @@ SOC_MODEL_RAW=$(getprop ro.soc.model)
 HARDWARE_RAW=$(getprop ro.hardware)
 SOC_PLATFORM=$(getprop ro.board.platform)
 SOC_MODEL=$(echo "$SOC_MODEL_RAW" | tr 'A-Z' 'a-z')
+# 部分 ROM 的 ro.soc.model 带 -AB / -AC 之类后缀（如 SM8750-AB）。
+# 不剥掉就会落到 case 的 *) 分支 → SOC_ID=unknown → 裁剪切删光 scripts/platform
+# → 运行期连"按平台声明自愈"都没料可读，永久降级且不可恢复。
+# 运行期（ctl.sh / service.sh）早已按"可能带后缀"处理，安装期必须拉齐。
+SOC_MODEL="${SOC_MODEL%%-*}"
 HARDWARE=$(echo "$HARDWARE_RAW" | tr 'A-Z' 'a-z')
 
 # 机型识别
@@ -274,8 +279,28 @@ if [ "$SOC_FOLDER" = "8gen3" ]; then
 fi
 
 # 平台能力声明：只允许已收录平台写频，未收录一律只读
-if [ -n "$SOC_ID" ] && [ -f "$MODPATH/scripts/platform/${SOC_ID}.conf" ]; then
-    DEEP_SUPPORT=$(grep '^DEEP_SUPPORT=' "$MODPATH/scripts/platform/${SOC_ID}.conf" 2>/dev/null | cut -d= -f2)
+# 不依赖精确文件名：先按 SOC_ID 找，找不到就在 platform 目录里取唯一一份。
+# 真机上出现过「SOC_ID 匹配成功、platform 目录里也确实有 conf，但精确路径没命中」
+# 导致 DEEP_SUPPORT 落成 0、整个模块静默降级的事故，这里必须留兜底。
+_pc=""
+if [ -n "$SOC_ID" ] && [ "$SOC_ID" != "unknown" ]; then
+    _pc="$MODPATH/scripts/platform/${SOC_ID}.conf"
+    if [ ! -f "$_pc" ]; then
+        # 注意：本块跑在平台裁剪之前，此刻目录里是整包 13 份 conf，
+        # 所以 _pcnt 通常不等于 1，这段兜底在真实安装流程里基本不触发。
+        # 真正兜住用户可见症状的是运行期 ctl.sh / service.sh 的自愈（裁剪后
+        # 目录只剩一份，能读到硬件声明）。这里保留只是为了极端情况下的防御，
+        # 不要指望它修安装期。
+        _pcnt=$(ls "$MODPATH"/scripts/platform/*.conf 2>/dev/null | wc -l)
+        if [ "$_pcnt" = "1" ]; then
+            _pc=$(ls "$MODPATH"/scripts/platform/*.conf 2>/dev/null | head -n1)
+        else
+            _pc=""
+        fi
+    fi
+fi
+if [ -n "$_pc" ] && [ -f "$_pc" ]; then
+    DEEP_SUPPORT=$(grep '^DEEP_SUPPORT=' "$_pc" 2>/dev/null | head -n1 | cut -d= -f2)
     case "$DEEP_SUPPORT" in 0|1) ;; *) DEEP_SUPPORT=0 ;; esac
 fi
 [ -z "$DEEP_SUPPORT" ] && DEEP_SUPPORT=0
@@ -2149,6 +2174,14 @@ mkdir -p /data/adb/LuciferNexus/config 2>/dev/null
     echo "MARKET=${MARKET_NAME:-}"
     echo "HYPEROS=${HYPEROS_VERSION:-}"
 } > /data/adb/LuciferNexus/config/device.conf 2>/dev/null
+
+# 回读校验：写失败或字段丢失会让模块在运行期永久静默降级，必须在安装时就喊出来，
+# 而不是等用户发现"功能开关点了没反应"再来查。
+_dev_chk=$(grep '^DEEP_SUPPORT=' /data/adb/LuciferNexus/config/device.conf 2>/dev/null | head -n1 | cut -d'=' -f2)
+if [ "$_dev_chk" != "$DEEP_SUPPORT" ]; then
+    log_warn "device.conf 校验失败: 期望 DEEP_SUPPORT=$DEEP_SUPPORT, 实得 ${_dev_chk:-空}"
+    ui_print "  [!] device.conf 写入异常，运行期将按 platform 声明自愈"
+fi
 log_info "平台裁剪: 保留 ${_keep}.conf | IS_XIAOMI=$IS_XIAOMI | DEEP_SUPPORT=${DEEP_SUPPORT:-0}"
 
 ui_print "  ----------------------------"

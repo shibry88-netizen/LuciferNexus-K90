@@ -51,7 +51,7 @@ _mod_ok "$MODDIR" || MODDIR="/data/adb/modules/LuciferNexus"
 # 配置与状态放在模块目录之外，覆盖安装 / 升级不会丢失。
 #   $DATA_DIR/config/   用户配置（applist、feature_state、cache_config）
 #   $DATA_DIR/backup/   系统参数原始快照，供 restore 还原
-DATA_DIR="/data/adb/LuciferNexus"
+DATA_DIR="${LN_DATA:-/data/adb/LuciferNexus}"
 CONF_DIR="$DATA_DIR/config"
 BACKUP_DIR="$DATA_DIR/backup"
 
@@ -183,14 +183,46 @@ do_status() {
     fi
     echo "EBPF:$avail:$on"
 
-    # 平台真相优先读安装期落盘的 device.conf，缺失时回退 getprop
-    local _sid _snm _deep _xm
-    _sid=""; _snm=""; _deep="0"; _xm="0"
+    # 平台真相优先读安装期落盘的 device.conf
+    local _sid _snm _deep _xm _pf _dv _psid _pcnt
+    _sid=""; _snm=""; _deep=""; _xm="0"
     if [ -f "$DEV_CONF" ]; then
         _sid=$(grep '^SOC_ID=' "$DEV_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2)
         _snm=$(grep '^SOC_NAME=' "$DEV_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2-)
         _deep=$(grep '^DEEP_SUPPORT=' "$DEV_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2)
         _xm=$(grep '^IS_XIAOMI=' "$DEV_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2)
+    fi
+    # 自愈：device.conf 缺失、字段空、或写着 0 时，回落到「安装期裁剪后剩下的 platform conf」。
+    # 安装期写 device.conf 可能失败（解压顺序、空间不足、OTA 后残留旧文件），
+    # 一旦落成 0，游戏定频与温控上限会永久静默降级且不报错——真机上就是这么发生的。
+    # 裁剪切保证 platform 目录最多只剩当前平台的一个 conf，读它等于读硬件能力声明本身，
+    # 所以它的优先级高于 device.conf 这个缓存。
+    if [ "$_deep" != "1" ]; then
+        # 先确定「当前是哪个平台」：device.conf 优先，缺失时回落 getprop
+        # （RO 上 ro.soc.model 可能带 -AB 之类后缀，剥掉再拼文件名）。
+        _psid="$_sid"
+        if [ -z "$_psid" ] || [ "$_psid" = "unknown" ]; then
+            _psid=$(getprop ro.soc.model 2>/dev/null | tr 'A-Z' 'a-z')
+            _psid="${_psid%%-*}"
+        fi
+        _pf=""
+        if [ -n "$_psid" ] && [ "$_psid" != "unknown" ]; then
+            _pf="$MODDIR/scripts/platform/${_psid}.conf"
+            if [ ! -f "$_pf" ]; then
+                # 只在目录恰好剩一份时兜底：多份时 head -1 会取到别的平台，
+                # 把未知设备误判成可写频，和 service.sh 的 platform_deep 保持同一规则。
+                _pcnt=$(ls "$MODDIR"/scripts/platform/*.conf 2>/dev/null | wc -l)
+                if [ "$_pcnt" = "1" ]; then
+                    _pf=$(ls "$MODDIR"/scripts/platform/*.conf 2>/dev/null | head -n1)
+                else
+                    _pf=""
+                fi
+            fi
+        fi
+        if [ -n "$_pf" ] && [ -f "$_pf" ]; then
+            _dv=$(grep '^DEEP_SUPPORT=' "$_pf" 2>/dev/null | head -n1 | cut -d'=' -f2)
+            case "$_dv" in 0|1) _deep="$_dv" ;; esac
+        fi
     fi
     [ -z "$_deep" ] && _deep=0
     is_xiaomi_dev && _xm=1 || _xm=0
@@ -199,10 +231,13 @@ do_status() {
     echo "SOC_NAME:${_snm:-}"
     echo "DEEP_SUPPORT:${_deep:-0}"
     echo "SCENE_SUPPORT:$(grep '^SCENE_SUPPORT=' "$DEV_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2)"
-    # 本机是否有 BAA 服务：没有就说明不存在老化降压，解容无需开启
-    local _baa=0
-    [ -e /vendor/bin/hw/battantiaging-service ] && _baa=1
-    [ -e /vendor/bin/hw/batteryantiaging-service ] && _baa=1
+    # 本机是否有 BAA 服务：没有就说明不存在老化降压，解容无需开启。
+    # 服务名随 ROM 变化（K90 实测 vendor.xiaomi.hardware.batteryantiaging-service），
+    # 用通配匹配，避免像旧版那样写死短名、把有服务的机器判成"本机无此功能"而锁死开关。
+    local _baa=0 _bf
+    for _bf in /vendor/bin/hw/*batteryantiaging* /vendor/bin/hw/*battantiaging*; do
+        [ -e "$_bf" ] && { _baa=1; break; }
+    done
     echo "BAA_SUPPORT:$_baa"
     echo "IS_XIAOMI:${_xm:-0}"
     echo "BRAND:$(getprop ro.product.brand 2>/dev/null)"

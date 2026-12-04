@@ -160,6 +160,43 @@ else
     ok "覆盖文件已移除（功能先关，数据后还原）"
 fi
 
+echo "== 14. K90 真名 vendor.xiaomi.hardware.* 必须能识别 =="
+# 真机事故：v5.9.2 只认 battantiaging-service / batteryantiaging-service 两个短名，
+# 而 K90 (HyperOS 4.0 / SM8750) 的服务叫 vendor.xiaomi.hardware.batteryantiaging-service，
+# 结果 SUPPORTED=0 → WebUI 锁死开关 → 整条解容链一次都没跑过。
+setup; x 1
+rm -f "$TMP/v/vendor/bin/hw/battantiaging-service" "$TMP/v/vendor/etc/init/battantiaging-service.rc"
+: > "$TMP/v/vendor/bin/hw/vendor.xiaomi.hardware.batteryantiaging-service"
+: > "$TMP/v/vendor/etc/init/vendor.xiaomi.hardware.batteryantiaging-service.rc"
+out=$(run status)
+case "$out" in *"SUPPORTED:1"*) ok "长名服务可识别";; *) bad "长名服务可识别" "$out";; esac
+out=$(run on)
+case "$out" in OK:on*) ok "长名服务可启用";; *) bad "长名服务可启用" "$out";; esac
+[ -f "$TMP/m/system/vendor/bin/hw/vendor.xiaomi.hardware.batteryantiaging-service" ] \
+    && ok "长名二进制已覆盖" || bad "长名二进制覆盖" "缺失"
+[ -f "$TMP/m/system/vendor/etc/init/vendor.xiaomi.hardware.batteryantiaging-service.rc" ] \
+    && ok "长名 rc 已覆盖" || bad "长名 rc 覆盖" "缺失"
+
+echo "== 15. 长短名共存时必须全部覆盖 =="
+# do_on 旧实现取 baa_bin 的「第一个」，多命名共存时只挡一个，
+# 另一个仍能被 init 拉起，表现为「开了但没用」。
+setup; x 1
+: > "$TMP/v/vendor/bin/hw/vendor.xiaomi.hardware.batteryantiaging-service"
+run on >/dev/null
+[ -f "$TMP/m/system/vendor/bin/hw/battantiaging-service" ] && ok "短名已覆盖" || bad "短名已覆盖" "缺失"
+[ -f "$TMP/m/system/vendor/bin/hw/vendor.xiaomi.hardware.batteryantiaging-service" ] \
+    && ok "长名已覆盖" || bad "长名已覆盖" "缺失"
+
+echo "== 16. 开机自愈 apply 也要补齐长名覆盖 =="
+setup; x 1
+: > "$TMP/v/vendor/bin/hw/vendor.xiaomi.hardware.batteryantiaging-service"
+run on >/dev/null
+rm -f "$TMP/m/system/vendor/bin/hw/vendor.xiaomi.hardware.batteryantiaging-service" \
+      "$TMP/m/vendor/bin/hw/vendor.xiaomi.hardware.batteryantiaging-service"
+run apply >/dev/null
+[ -f "$TMP/m/system/vendor/bin/hw/vendor.xiaomi.hardware.batteryantiaging-service" ] \
+    && ok "apply 补齐长名覆盖" || bad "apply 补齐长名" "缺失"
+
 rm -rf "$TMP"
 echo
 echo "RESULT  PASS $PASS / FAIL $FAIL"

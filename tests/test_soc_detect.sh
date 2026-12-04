@@ -3,7 +3,20 @@
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SEG=$(mktemp)
-sed -n '47,282p' "$ROOT/customize.sh" > "$SEG"
+# 用锚点而不是行号：customize.sh 动几行就会让固定行号范围错位，
+# 一旦切在语法中间，整段跑不出任何结果（17 项全挂且看不出原因）。
+# 起：SOC 属性读取；止：CPU 簇架构注释（此时能力声明已算完）。
+awk '/^SOC_MODEL_RAW=/{f=1} f{print} f && /^# CPU 簇架构/{exit}' "$ROOT/customize.sh" > "$SEG"
+
+# 上界保护：结束锚点一旦被改写，awk 会一路 print 到 EOF，把安装逻辑
+# （rm -rf "$MODPATH"、写 /data/adb/LuciferNexus/...）整段 source 进来。
+# 行数超界直接中止，宁可不测也不能在开发机上跑安装脚本。
+SEGL=$(wc -l < "$SEG" 2>/dev/null || echo 0)
+if [ "$SEGL" -lt 200 ] || [ "$SEGL" -gt 320 ]; then
+    echo "  FAIL  抽取 SOC 检测段异常（${SEGL} 行），锚点可能失配，为安全起见中止"
+    rm -f "$SEG"
+    exit 1
+fi
 
 PASS=0; FAIL=0
 run_case() {
@@ -33,6 +46,8 @@ run_case() {
 # 目录，所以已收录平台也会因读不到 conf 而落 0 —— 该用例只校验 ID/目录映射。
 echo "== 平台映射（DEEP 由 conf 决定，此处仅校验 ID/目录）=="
 run_case SM8750 "" Redmi   sm8750 8E     0 "骁龙 8 Elite"
+# 部分 ROM 的 ro.soc.model 带后缀；不剥会判 unknown → 裁剪切删光 platform → 不可自愈
+run_case SM8750-AB "" Redmi sm8750 8E   0 "带后缀 SM8750-AB"
 run_case SM8850 "" Xiaomi  sm8850 8E5    0 "骁龙 8 Elite Gen 5"
 run_case SM8650 "" Xiaomi  sm8650 8gen3  0 "骁龙 8 Gen 3"
 run_case SM8550 "" Redmi   sm8550 8gen2  0 "骁龙 8 Gen 2"
