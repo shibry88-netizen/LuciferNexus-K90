@@ -64,10 +64,10 @@
   var _seq = 0;
   var EXEC_TIMEOUT = 12000;
 
-  function rawExec(cmd) {
+  function rawExec(cmd, timeout) {
     return new Promise(function (resolve) {
       var settled = false;
-      var timer = setTimeout(function () { done(124, '', 'timeout'); }, EXEC_TIMEOUT);
+      var timer = setTimeout(function () { done(124, '', 'timeout'); }, timeout || EXEC_TIMEOUT);
 
       function done(code, out, err) {
         if (settled) return;
@@ -137,7 +137,7 @@
       task = _queue.shift();
     }
     _running++;
-    rawExec(task.cmd).then(function (res) {
+    rawExec(task.cmd, task.timeout).then(function (res) {
       _running--;
       task.resolve(res);
       pump();
@@ -145,17 +145,17 @@
     pump();
   }
 
-  function exec(cmd, urgent) {
+  function exec(cmd, urgent, timeout) {
     return new Promise(function (resolve) {
-      var task = { cmd: cmd, resolve: resolve, urgent: !!urgent };
+      var task = { cmd: cmd, resolve: resolve, urgent: !!urgent, timeout: timeout };
       if (urgent) _queue.unshift(task); else _queue.push(task);
       pump();
     });
   }
 
   // 调用 ctl.sh
-  function ctl(args, urgent) {
-    return exec(CTL + ' ' + args, urgent);
+  function ctl(args, urgent, timeout) {
+    return exec(CTL + ' ' + args, urgent, timeout);
   }
 
   /* ─────────── 解析 KEY:VALUE ─────────── */
@@ -750,9 +750,9 @@
       var note;
       if (!xiaomi) note = '当前设备不是小米/红米/POCO，本功能在 shell 层已硬禁用。';
       else if (!sup) note = '本机没有部署 BAA 抗老化服务，不存在老化降压，无需解容。';
-      else if (!on) note = '开启后会在下次开机阻止 BAA 启动，充电截止电压回到出厂未降压值。';
+      else if (!on) note = '开启后需完整重启（关机再开机）才生效，系统软重启/仅重启界面无效；生效后充电截止电压回到出厂未降压值。';
       else if (act) note = 'BAA 已停止且覆盖文件就位，当前处于解容状态。';
-      else note = '覆盖文件已创建，但服务仍在运行。重启后才会彻底阻断。';
+      else note = '覆盖文件已创建，但服务仍在运行。需完整重启（关机再开机）才会彻底阻断，软重启无效。';
 
       var actRow = on
         ? rowHtml('bu-restore', '恢复原厂策略', '移除覆盖文件并还原学习数据，重启后 BAA 重新接管')
@@ -1942,7 +1942,7 @@
       if (!state.isXiaomi) { inp.checked = false; toast('小米设备专属功能，当前设备不可用'); return; }
       if (!enable) {
         inp.disabled = true;
-        ctl('feat off batteryunlock', true).then(function (r) {
+        ctl('feat off batteryunlock', true, 30000).then(function (r) {
           inp.disabled = false;
           var ok = /^OK/.test((r.out || '').trim());
           var msg = (r.out || '').replace(/^ERR:/, '').trim();
@@ -1971,14 +1971,14 @@
               '<li>可随时关闭；卸载模块会自动恢复</li>'
       }, function () {
         inp.disabled = true;
-        ctl('feat on batteryunlock', true).then(function (r) {
+        ctl('feat on batteryunlock', true, 45000).then(function (r) {
           inp.disabled = false;
           var ok = /^OK/.test((r.out || '').trim());
           if (ok) {
             state.features[id] = 'enabled';
             inp.checked = true;
             if (item) item.classList.remove('is-off');
-            toast('电池解容已开启，重启后彻底生效');
+            toast('电池解容已开启，需完整重启（关机再开机）生效，软重启无效');
           } else {
             inp.checked = false;
             var msg = (r.out || '').replace(/^ERR:/, '');
@@ -2277,7 +2277,7 @@
         if (!state.isXiaomi) { dsw.checked = false; toast('小米设备专属功能，当前设备不可用'); return; }
         if (!dsw.checked) {
           dsw.disabled = true;
-          ctl('feat off batteryunlock', true).then(function (r) {
+          ctl('feat off batteryunlock', true, 30000).then(function (r) {
             dsw.disabled = false;
             var ok = /^OK/.test((r.out || '').trim());
             var msg = (r.out || '').replace(/^ERR:/, '').trim();
@@ -2309,11 +2309,11 @@
                 '<li>只释放被策略压住的容量，不会让已衰减的电芯变新</li>' +
                 '<li>可随时关闭；卸载模块会自动恢复</li>'
         }, function () {
-          ctl('feat on batteryunlock', true).then(function (r) {
+          ctl('feat on batteryunlock', true, 45000).then(function (r) {
             if (/^OK/.test((r.out || '').trim())) {
               state.features[id] = 'enabled';
               dsw.checked = true;
-              toast('电池解容已开启，重启后彻底生效');
+              toast('电池解容已开启，需完整重启（关机再开机）生效，软重启无效');
               loadFeatures();
               setTimeout(function () { if (state.detailId === 'batteryunlock') renderBatteryUnlock(); }, 600);
             } else {
