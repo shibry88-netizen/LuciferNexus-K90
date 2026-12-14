@@ -7,6 +7,8 @@
 <meta name="color-scheme" content="dark light">
 <title>LuciferNexus</title>
 <link rel="stylesheet" href="style.css?v=__BUILD__">
+<link rel="stylesheet" href="intro/intro.css?v=__BUILD__">
+<script src="intro/intro.js?v=__BUILD__" defer></script>
 <script src="app.js?v=__BUILD__" defer></script>
 </head>
 <body>
@@ -25,6 +27,15 @@
     <p class="splash-hello" id="splash-hello">欢迎尊贵的用户使用本模块</p>
     <div class="splash-bar"><i></i></div>
   </div>
+</div>
+
+<!-- ══════════ 开屏动画：animated WebP（绕开 WebView 自动播放限制）══════════ -->
+<div class="film-splash" id="intro-wrap" hidden aria-hidden="true">
+  <div class="fs-glass" aria-hidden="true"><div class="fs-frost"></div><div class="fs-shade"></div></div>
+  <div class="fs-frame">
+    <img id="intro-img" alt="" src="intro/intro.webp">
+  </div>
+  <button class="fs-skip" id="intro-skip" type="button" aria-label="跳过开屏动画">跳过</button>
 </div>
 
 <div class="bg-layer" aria-hidden="true"></div>
@@ -295,6 +306,17 @@
           <button data-rate="2000">2 秒</button>
           <button data-rate="3000">3 秒</button>
           <button data-rate="5000">5 秒</button>
+        </div>
+        <div class="sect-head sect-head-sub"><span class="sect-title">开屏动画</span><span class="sect-rule"></span></div>
+        <div class="row-item">
+          <div class="row-main">
+            <div class="row-title">4K 开屏影片</div>
+            <div class="row-sub">播放带声音的开屏影片，可随时跳过；关闭后下次生效</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="film-switch">
+            <span class="switch-track"><span class="switch-knob"></span></span>
+          </label>
         </div>
       </div>
 

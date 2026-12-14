@@ -1565,6 +1565,8 @@ h1, h2, p { margin: 0; }
   transition: opacity 520ms var(--ease), visibility 520ms var(--ease);
 }
 .splash.is-out { opacity: 0; visibility: hidden; pointer-events: none; }
+/* 影片开屏接管时，旧开屏整块让位（display:grid 会压过 [hidden]，必须显式写） */
+.splash[hidden] { display: none !important; }
 .splash-glow {
   position: absolute; width: 520px; height: 520px; border-radius: 50%;
   background: radial-gradient(circle, rgba(56, 224, 160, .16), transparent 62%);

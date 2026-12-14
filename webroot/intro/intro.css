@@ -1,0 +1,141 @@
+/* ══════════════════════════════════════════════════════════════
+   开屏影片（v5.9.4 新增）
+   4K 优先 / 1080 兜底；跳过、播完、出错一律销毁 <video>，音频随之消失。
+   只动 transform / opacity；模糊底纹用低分辨率 canvas 拉伸实现，不用
+   filter:blur（大屏面积上开销太高）。
+   ══════════════════════════════════════════════════════════════ */
+
+.film-splash {
+  position: fixed; inset: 0; z-index: 10000;
+  overflow: hidden; isolation: isolate;
+  background: #04060b; color: #e8f2ff;
+  opacity: 1;
+  transition: opacity 420ms var(--ease, ease);
+  -webkit-tap-highlight-color: transparent;
+}
+.film-splash[hidden] { display: none !important; }
+.film-splash.is-out { opacity: 0; pointer-events: none; }
+
+/* ── 背景玻璃：把影片首帧拉成低分辨率底纹，填满 16:9 之外的黑边 ── */
+.fs-glass { position: absolute; inset: 0; z-index: 0; background: #05080e; overflow: hidden; }
+.fs-bleed {
+  position: absolute; left: -4%; top: -4%; width: 108%; height: 108%;
+  display: block; object-fit: cover;
+  filter: saturate(1.45) brightness(.62);
+  opacity: .92;
+}
+.film-splash.is-lite .fs-bleed { display: none; }
+.fs-frost {
+  position: absolute; inset: 0; pointer-events: none;
+  background: linear-gradient(150deg,
+    rgba(196, 220, 246, .055), rgba(150, 182, 220, .02) 46%, rgba(206, 228, 252, .05));
+}
+.fs-shade {
+  position: absolute; inset: 0; pointer-events: none;
+  background:
+    radial-gradient(132% 92% at 50% 50%, rgba(0, 0, 0, 0) 24%, rgba(0, 0, 0, .46) 100%),
+    linear-gradient(to bottom, rgba(3, 6, 11, .55), rgba(3, 6, 11, 0) 24%,
+      rgba(3, 6, 11, 0) 76%, rgba(3, 6, 11, .55));
+}
+
+/* ── 16:9 画面，居中不裁切 ── */
+.fs-frame {
+  position: absolute; left: 50%; top: 50%; z-index: 2;
+  transform: translate(-50%, -50%);
+  /* 不用 min()/aspect-ratio/dvh —— 部分 WebView 会把它们解析成视频原始宽度，
+     导致 3840px 的超宽画面被裁切。用 100% 容器宽 + 固定 16:9 高度最稳。 */
+  width: 100%;
+  height: 56.25vw;
+  max-height: 100%;
+  background: #02040a;
+  box-shadow:
+    0 0 0 1px rgba(214, 236, 255, .14),
+    0 18px 70px rgba(0, 3, 10, .6),
+    0 0 90px rgba(110, 164, 232, .12);
+}
+#intro-img {
+  position: absolute; inset: 0; width: 100%; height: 100%;
+  object-fit: contain; display: block; background: #02040a;
+}
+
+#intro-img { z-index: 2; pointer-events: none; opacity: 0; transition: opacity 500ms ease; }
+.film-splash.is-playing #intro-img { opacity: 1; }
+
+
+/* ── 进度条 ── */
+.fs-bar {
+  position: absolute; left: 0; right: 0; bottom: 0; height: 2px; z-index: 5;
+  background: rgba(200, 226, 255, .1); overflow: hidden;
+  opacity: 0; transition: opacity 400ms ease;
+}
+.film-splash.is-playing .fs-bar { opacity: 1; }
+.fs-bar i {
+  display: block; height: 100%; width: 100%;
+  transform: scaleX(0); transform-origin: 0 50%;
+  background: linear-gradient(90deg, rgba(150, 205, 255, .9), rgba(214, 240, 255, .95));
+}
+
+/* ── 跳过 ── */
+.fs-skip {
+  position: absolute; z-index: 6;
+  top: calc(16px + env(safe-area-inset-top, 0px)); right: 14px;
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 9px 14px; border-radius: 999px;
+  border: 1px solid rgba(200, 226, 255, .26);
+  background: rgba(12, 22, 36, .5);
+  color: #d8e9fb; font: 500 12px/1 var(--font-ui, -apple-system, sans-serif);
+  letter-spacing: .04em; cursor: pointer;
+  opacity: 0; visibility: hidden; transform: translateY(-6px);
+  transition: opacity 320ms ease, transform 320ms ease, visibility 320ms ease;
+  -webkit-tap-highlight-color: transparent;
+}
+.film-splash:not(.is-out) .fs-skip { opacity: 1; visibility: visible; transform: none; }
+.fs-skip:active { background: rgba(30, 52, 78, .72); }
+.fs-skip svg { width: 11px; height: 11px; stroke: currentColor; stroke-width: 1.8;
+  fill: none; stroke-linecap: round; stroke-linejoin: round; }
+
+/* ── 声音提示 / 播放闸门 ── */
+.fs-sound {
+  position: absolute; z-index: 6; left: 50%;
+  bottom: calc(22px + env(safe-area-inset-bottom, 0px));
+  transform: translate(-50%, 8px);
+  display: inline-flex; align-items: center; gap: 7px;
+  padding: 9px 15px; border-radius: 999px;
+  border: 1px solid rgba(200, 226, 255, .24);
+  background: rgba(10, 20, 32, .62);
+  color: #cfe4f8; font: 500 12px/1 var(--font-ui, -apple-system, sans-serif);
+  cursor: pointer; opacity: 0; visibility: hidden;
+  transition: opacity 280ms ease, transform 280ms ease, visibility 280ms ease;
+  -webkit-tap-highlight-color: transparent;
+}
+.fs-sound.is-on { opacity: 1; visibility: visible; transform: translate(-50%, 0); }
+.fs-sound svg { width: 14px; height: 14px; stroke: currentColor; fill: none;
+  stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+
+.fs-gate {
+  position: absolute; inset: 0; z-index: 7;
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 14px; border: 0; margin: 0; padding: 0;
+  background: rgba(4, 8, 14, .35);
+  color: #e6f2ff; cursor: pointer;
+  font: 500 13px/1.4 var(--font-ui, -apple-system, sans-serif);
+  opacity: 0; visibility: hidden; transition: opacity 260ms ease, visibility 260ms ease;
+  -webkit-tap-highlight-color: transparent;
+}
+.fs-gate.is-on { opacity: 1; visibility: visible; }
+.fs-gate i {
+  display: grid; place-items: center;
+  width: 58px; height: 58px; border-radius: 50%;
+  border: 1px solid rgba(210, 236, 255, .38);
+  background: rgba(16, 30, 46, .62);
+  box-shadow: 0 0 32px rgba(120, 178, 244, .2);
+}
+.fs-gate svg { width: 22px; height: 22px; fill: currentColor; margin-left: 3px; }
+
+/* ── 减少动态效果：只要海报 ── */
+@media (prefers-reduced-motion: reduce) {
+  .film-splash, .film-splash .fs-bleed, #intro-img,
+  .fs-skip, .fs-sound, .fs-gate, .fs-bar {
+    transition-duration: .001ms !important;
+  }
+}

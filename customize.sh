@@ -1995,11 +1995,17 @@ if [ "$INSTALL_CACHE" = "0" ]; then
 fi
 
 if [ "$INSTALL_WEBUI" = "1" ]; then
+    # v5.9.5 起开屏资源迁移到 intro/，旧的 splash/ 一律清掉，
+    # 既省 17MB 也避免旧 index.html 残留引用命中缓存
+    rm -rf "$MODPATH/webroot/splash"
     ui_print "  [OK] WebUI 管理面板"
 else
     if [ -d "$MODPATH/webroot" ]; then
         [ -f "$MODPATH/webroot/icon.png" ] && mv "$MODPATH/webroot/icon.png" "$MODPATH/webroot/不启用.png"
         rm -f "$MODPATH/webroot/index.html" "$MODPATH/webroot/app.js" "$MODPATH/webroot/style.css" "$MODPATH/webroot/config.json"
+        # 开屏影片 17MB，不装 WebUI 就没有任何入口能播到它，必须一起删掉
+        rm -rf "$MODPATH/webroot/splash"
+        rm -rf "$MODPATH/webroot/intro"
     fi
     ui_print "  >> 跳过 WebUI"
 fi

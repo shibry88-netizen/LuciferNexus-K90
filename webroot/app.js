@@ -2254,6 +2254,17 @@
       });
     });
 
+    // 开屏影片开关：只影响下次启动，本次已在播的不打断
+    var fsw = $('film-switch');
+    if (fsw) {
+      if (window.LNIntro) fsw.checked = LNIntro.enabled();
+      fsw.addEventListener('change', function () {
+        var on = !!fsw.checked;
+        if (window.LNIntro) LNIntro.setEnabled(on);
+        toast(on ? '开屏影片已开启，下次打开生效' : '开屏影片已关闭，下次打开不再播放');
+      });
+    }
+
     // 功能详情二级页
     var back = $('detail-back');
     if (back) back.addEventListener('click', closeDetail);
@@ -2417,16 +2428,45 @@
     });
   }
 
-  /* ─────────── 开屏动画 ─────────── */
-  // 3 秒；文案里的机型取自 ctl status 的 MARKET / MODEL。
-  // 若 reduced-motion 开启则缩短到 0.5s，不做无意义的等待。
-  function runSplash() {
+  /* ─────────── 开屏 ─────────── */
+  // 静音播 4K 影片；起不来换 1080，再不行退回原来的 3 秒文字开屏。
+  // 影片侧的收尾由 intro/intro.js 负责，这里只决定「谁上场」和出错补位。
+  function startSplash() {
+    var old = $('splash');
+    if (window.LNIntro && LNIntro.enabled()) {
+      var mounted = false;
+      try {
+        mounted = LNIntro.start({
+          onDone: function (reason) {
+            if (reason === 'fail' || reason === 'error' || reason === 'timeout') {
+              // 影片放不出来 / 起播被拦死 / 手势也起不来：把文字开屏请回来顶一下
+              runSplash(1600);
+            } else if (old && old.parentNode) {
+              // 正常跳过 / 播完：文字开屏用完即弃，不留在 DOM 里
+              old.parentNode.removeChild(old);
+            }
+          }
+        });
+      } catch (e) {
+        mounted = false;
+      }
+      if (mounted) {
+        // 先留着（hidden），影片失败时还要靠它补位
+        if (old) old.hidden = true;
+        return;
+      }
+    }
+    runSplash();
+  }
+
+  // hold 省略时按 reduced-motion 取 0.5s / 3s；补位时传更短的值。
+  function runSplash(hold) {
     var el = $('splash');
     if (!el) return;
+    el.hidden = false;
     var reduce = false;
     try { reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches; } catch (e) {}
-    var hold = reduce ? 500 : 3000;
-    var hello = $('splash-hello');
+    var wait = num(hold, 0) || (reduce ? 500 : 3000);
 
     function dismiss() {
       if (!el || el.classList.contains('is-out')) return;
@@ -2436,9 +2476,17 @@
       }, 560);
     }
 
+    setTimeout(dismiss, wait);
+  }
+
+  // 首屏前先取一次 status：机型名与能力位要尽早就位，
+  // 否则「平台未收录」「解容」这些依赖能力位的块会先按默认值闪一下。
+  // 这段原先长在文字开屏里，换成影片开屏后它不会执行，故独立出来。
+  function primeStatus() {
     ctl('status').then(function (r) {
       var m = parseKV(r.out || '');
       var dev = (m.MARKET || m.MODEL || '').trim();
+      var hello = $('splash-hello');
       if (dev && hello) hello.textContent = '欢迎尊贵的 ' + dev + ' 用户使用本模块';
       if (m.IS_XIAOMI === '0') state.isXiaomi = false;
       else if (m.IS_XIAOMI === '1') state.isXiaomi = true;
@@ -2447,13 +2495,12 @@
       state.baaSupported = m.BAA_SUPPORT !== '0';
       state.deviceLabel = dev || state.deviceLabel;
     }, function () {});
-
-    setTimeout(dismiss, hold);
   }
 
   /* ─────────── 启动 ─────────── */
   function boot() {
-    runSplash();
+    startSplash();
+    primeStatus();
     loadTheme();
 
     var savedRate = 3000;
