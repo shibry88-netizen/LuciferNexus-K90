@@ -922,18 +922,26 @@ do_feat() {
                 chmod 0755 "$BAA_SCRIPT" 2>/dev/null
                 # 解容是「禁用 BAA 老化降压」：失败必须回滚状态，
                 # 否则界面显示已启用、实际服务还在跑。
-                _br=$(sh "$BAA_SCRIPT" on 2>&1)
-                case "$_br" in
-                    OK:*)
-                        set_feature_state "$fid" enabled
-                        echo "OK:电池解容已启用"
-                        ;;
-                    *)
-                        set_feature_state "$fid" disabled
-                        echo "$_br"
-                        return 1
-                        ;;
-                esac ;;
+                # 用返回码判定并把 stdout / stderr 分流：KSU/APatch 无
+                # resetprop、kill 或 tar 的告警会写 stderr，若用 2>&1 合并再
+                # case OK:* 判断，会被这些噪音打断，误报「开启失败」——
+                # 而实际覆盖文件与 enabled=1 早已落盘、重启后正常生效。
+                _bt="${LOG_DIR}/.baa_on.$$"
+                mkdir -p "$LOG_DIR" 2>/dev/null
+                sh "$BAA_SCRIPT" on >"${_bt}.out" 2>"${_bt}.err"
+                _brc=$?
+                if [ "$_brc" -eq 0 ]; then
+                    set_feature_state "$fid" enabled
+                    echo "OK:电池解容已启用（需完整重启生效）"
+                else
+                    set_feature_state "$fid" disabled
+                    _be=$(tail -n1 "${_bt}.err" 2>/dev/null)
+                    [ -n "$_be" ] || _be=$(tail -n1 "${_bt}.out" 2>/dev/null)
+                    echo "ERR:${_be:-开启失败}"
+                    rm -f "${_bt}.out" "${_bt}.err"
+                    return 1
+                fi
+                rm -f "${_bt}.out" "${_bt}.err" ;;
             *)       echo "OK:已启用" ;;
         esac
     else

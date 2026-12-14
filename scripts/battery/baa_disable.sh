@@ -162,6 +162,19 @@ baa_pids() {
     printf '%s' "${_bpout# }"
 }
 
+# init 里的服务名：通常等于二进制 basename（rc 的 service <name> <path>）。
+# 用于 stop/start，让 init 立即停用/恢复服务，而不必等重启。
+baa_svc_names() {
+    _sn=""
+    for _b in $BAA_BINS; do
+        [ -e "$_b" ] || continue
+        _n="${_b##*/}"
+        case " $_sn " in *" $_n "*) continue ;; esac
+        _sn="$_sn $_n"
+    done
+    printf '%s' "${_sn# }"
+}
+
 # 模块内用于覆盖的空文件路径（对应 vendor 相对路径）
 # Magisk 在 system-as-root 设备上会把 system/vendor 重定向到 /vendor，
 # 但不同版本行为不一致；两处都建，任一生效即可。
@@ -289,7 +302,18 @@ do_on() {
         find "$BAA_DIR" -mindepth 1 -delete 2>/dev/null
     fi
 
-    # 3) 结束当前实例（init 非 oneshot 时会重拉，覆盖文件重启后才真正阻断）
+    # 3) 让 init 立即停止服务并禁止其自启（内存态）：
+    #    · 立即生效，无需重启；
+    #    · AOSP init 规定「class_start 不启动被显式 disabled 的服务」，
+    #      因此软重启 (stop; start / 重启 zygote) 时 BAA 不会被重新拉起；
+    #    · 完整重启后 init 重新解析 rc，disabled 丢失 —— 由第 1 步的
+    #      覆盖文件负责持久阻断。两者配合：软重启靠 stop，硬重启靠覆盖。
+    _svcs=$(baa_svc_names)
+    if command -v stop >/dev/null 2>&1; then
+        for _svc in $_svcs; do stop "$_svc" 2>/dev/null; done
+    fi
+
+    # 3.1) 结束当前实例（init 非 oneshot 时会重拉，覆盖文件重启后才真正阻断）
     _pids=$(baa_pids)
     for _p in $_pids; do
         kill "$_p" 2>/dev/null
@@ -333,6 +357,15 @@ do_off() {
     # 卸载侧就会以为已还原而删掉唯一备份，学习数据永久丢失。
     do_restore
     _rst=$?
+
+    # 重新启用服务：与 do_on 的 stop 对称。
+    # 若本会话只用 stop 停过（没经历完整重启），start 可立即恢复 BAA；
+    # 若已完整重启、rc 被空文件覆盖，init 里已没有该服务定义，start 会
+    # 失败（无害），此时仍需再完整重启一次才能让 rc 恢复——属固有限制。
+    _svcs=$(baa_svc_names)
+    if command -v start >/dev/null 2>&1; then
+        for _svc in $_svcs; do start "$_svc" 2>/dev/null; done
+    fi
 
     # 还原持久化属性（开启时备份过才写回）
     _pb=$(conf_get prop_backup "")
