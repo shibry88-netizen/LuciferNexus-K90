@@ -1288,7 +1288,74 @@ do_dex() {
         echo "OK:${3}"
         return 0
     fi
+    if [ "$op" = "compile" ]; then
+        local sub="${3:-status}"
+        local script="$MODDIR/scripts/dex2oat/dex2oat_compile.sh"
+        local work="$DATA_DIR/dex2oat"
+        local sf="$work/compile.state"
+        case "$sub" in
+            start)
+                local scope="${4:-third}"
+                case "$scope" in third|all) ;; *) echo "ERR:scope"; return 1 ;; esac
+                if [ "$cur" = "verify" ]; then echo "ERR:verify-mode"; return 1; fi
+                local pid
+                pid=$(sed -n 's/^PID://p' "$sf" 2>/dev/null | head -1)
+                if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then echo "ERR:busy"; return 1; fi
+                [ -f "$script" ] || { echo "ERR:no-script"; return 1; }
+                mkdir -p "$work" 2>/dev/null
+                rm -f "$work/compile.stop" 2>/dev/null
+                if command -v setsid >/dev/null 2>&1; then
+                    MODDIR="$MODDIR" LN_DATA="$DATA_DIR" setsid sh "$script" run "$scope" </dev/null >/dev/null 2>&1 &
+                else
+                    MODDIR="$MODDIR" LN_DATA="$DATA_DIR" nohup sh "$script" run "$scope" </dev/null >/dev/null 2>&1 &
+                fi
+                echo "OK:started"
+                ;;
+            stop)
+                mkdir -p "$work" 2>/dev/null
+                touch "$work/compile.stop" 2>/dev/null
+                echo "OK:stopping"
+                ;;
+            status)
+                if [ -f "$sf" ]; then
+                    # 进程已消失但状态还停在 RUNNING=1（被系统杀死/异常退出）时自动纠正
+                    if grep -q '^RUNNING:1' "$sf" 2>/dev/null; then
+                        local pid st now
+                        pid=$(sed -n 's/^PID://p' "$sf" 2>/dev/null | head -1)
+                        st=$(sed -n 's/^START://p' "$sf" 2>/dev/null | head -1)
+                        now=$(date +%s 2>/dev/null || echo 0)
+                        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+                            :
+                        elif [ -z "$pid" ] && [ -n "$st" ] && [ $((now - st)) -lt 15 ] 2>/dev/null; then
+                            :   # 刚启动，脚本尚未写入 PID
+                        else
+                            sed -i 's/^RUNNING:1$/RUNNING:0/' "$sf" 2>/dev/null
+                            sed -i 's/^STOPPED:0$/STOPPED:2/' "$sf" 2>/dev/null
+                            grep -q '^FINISH:.' "$sf" 2>/dev/null || echo "FINISH:${now}" >> "$sf" 2>/dev/null
+                        fi
+                    fi
+                    cat "$sf"
+                else
+                    echo "RUNNING:0"
+                    echo "TOTAL:0"
+                    echo "DONE:0"
+                    echo "OK:0"
+                    echo "FAIL:0"
+                    echo "CURRENT:"
+                    echo "SCOPE:"
+                    echo "MODE:"
+                    echo "START:"
+                    echo "FINISH:"
+                    echo "STOPPED:0"
+                fi
+                ;;
+            *) echo "ERR:arg"; return 1 ;;
+        esac
+        return 0
+    fi
     echo "MODE:$cur"
+    echo "APPS_THIRD:$(pm list packages -3 2>/dev/null | wc -l | tr -d ' ')"
+    echo "APPS_ALL:$(pm list packages 2>/dev/null | wc -l | tr -d ' ')"
 }
 
 # ── 线程配置概览 ──

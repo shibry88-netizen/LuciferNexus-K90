@@ -231,6 +231,8 @@
     baaSupported: true,  // 本机是否部署了 BAA 抗老化服务
     boostOn: false,      // 极限充电加速（dtbo）当前是否已写入
     boostInfo: null,     // 极限充电加速的机型/参数信息（status 返回）
+    dexRunning: false,   // dex2oat 已安装应用优化是否在运行
+    dexScope: 'third',   // dex2oat 优化范围：third | all
     deviceLabel: ''
   };
 
@@ -1121,8 +1123,81 @@
     { id: 'everything', name: '全部编译', sub: '最激进，首次开机耗时明显' },
     { id: 'verify', name: '仅校验', sub: '最省空间，启动略慢' }
   ];
+  var dexPollTimer = null;
+
+  function stopDexPoll() {
+    if (dexPollTimer) { clearInterval(dexPollTimer); dexPollTimer = null; }
+  }
+
+  function dexNum(v) {
+    var n = parseInt(v, 10);
+    return isNaN(n) ? 0 : n;
+  }
+
+  function dexDur(sec) {
+    sec = Math.max(0, Math.floor(sec || 0));
+    var m = Math.floor(sec / 60), s = sec % 60;
+    return m > 0 ? (m + ' 分 ' + s + ' 秒') : (s + ' 秒');
+  }
+
+  function dexTime(ts) {
+    ts = dexNum(ts);
+    if (!ts) return '';
+    var d = new Date(ts * 1000);
+    function p(n) { return n < 10 ? '0' + n : '' + n; }
+    return p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+  }
+
+  function renderDexRun(m) {
+    var box = $('dex-run-box'), btn = $('dex-run-btn');
+    if (!box || !btn) return;
+    var running = (m.RUNNING || '0') === '1';
+    var total = dexNum(m.TOTAL), done = dexNum(m.DONE), ok = dexNum(m.OK), fail = dexNum(m.FAIL);
+    if (running) {
+      var pct = total > 0 ? Math.min(100, Math.round(done * 100 / total)) : 0;
+      var cur = m.CURRENT || '';
+      var elapsed = Math.floor(Date.now() / 1000) - dexNum(m.START);
+      box.innerHTML =
+        '<div class="dex-prog"><div class="dex-prog-fill" style="width:' + pct + '%"></div></div>' +
+        '<div class="dex-prog-text">正在优化 ' + (cur || '准备中') + '（' + done + '/' + (total || '?') + '）</div>' +
+        '<div class="dex-prog-sub">成功 ' + ok + ' · 失败 ' + fail + ' · 已用时 ' + dexDur(elapsed) + '</div>';
+      btn.textContent = '停止优化';
+      btn.classList.remove('btn-primary');
+      btn.classList.add('btn-ghost');
+    } else {
+      btn.textContent = '开始优化已安装应用';
+      btn.classList.add('btn-primary');
+      btn.classList.remove('btn-ghost');
+      if (m.FINISH && total > 0) {
+        var head = m.STOPPED === '1' ? '已手动停止' : (m.STOPPED === '2' ? '任务被中断' : '上次完成');
+        box.innerHTML = '<div class="dex-prog-text">' + head + '：成功 ' + ok + ' · 失败 ' + fail +
+          ' · 共 ' + total + ' 个 · 用时 ' + dexDur(dexNum(m.FINISH) - dexNum(m.START)) +
+          (dexTime(m.FINISH) ? '（' + dexTime(m.FINISH) + '）' : '') + '</div>';
+      } else {
+        box.innerHTML = '';
+      }
+    }
+  }
+
+  function startDexPoll() {
+    stopDexPoll();
+    function tick() {
+      if (state.page !== 'detail' || state.detailId !== 'dex2oat' || !$('dex-run-box')) { stopDexPoll(); return; }
+      ctl('dex compile status').then(function (r) {
+        var m = kv(r.out || '');
+        var was = !!state.dexRunning;
+        state.dexRunning = m.RUNNING === '1';
+        renderDexRun(m);
+        if (was && !state.dexRunning) toast(m.STOPPED === '1' ? '已停止优化' : '优化完成');
+        if (!state.dexRunning) stopDexPoll();
+      });
+    }
+    dexPollTimer = setInterval(tick, 1500);
+  }
+
   function renderDexDetail() {
     var meta = FEATURE_META['dex2oat'];
+    stopDexPoll();
     ctl('dex').then(function (r) {
       var m = kv(r.out);
       var cur = m.MODE || 'speed-profile';
@@ -1130,20 +1205,66 @@
         return '<button data-dex="' + o.id + '" class="' + (cur === o.id ? 'is-on' : '') + '">' +
           o.name + '<small>' + o.sub + '</small></button>';
       }).join('');
+      state.dexScope = state.dexScope || 'third';
+      var scopeBtns =
+        '<button data-scope="third" class="' + (state.dexScope === 'third' ? 'is-on' : '') + '">第三方应用<small>约 ' +
+          (m.APPS_THIRD || '--') + ' 个，耗时更短</small></button>' +
+        '<button data-scope="all" class="' + (state.dexScope === 'all' ? 'is-on' : '') + '">全部应用<small>约 ' +
+          (m.APPS_ALL || '--') + ' 个，含系统应用</small></button>';
       detailShell(meta,
         heroHtml(meta.icon, 'dex2oat 编译优化', '调整应用安装与运行期的编译策略') +
         '<div class="dcard"><div class="dcard-h">编译模式</div><div class="opt2" id="dex-opt">' +
-        btns + '</div><div class="dcard-note">切换后立即写入系统属性，对新安装的应用生效。</div></div>');
+        btns + '</div><div class="dcard-note">切换后立即写入系统属性，对新安装的应用生效。</div></div>' +
+        '<div class="dcard"><div class="dcard-h">优化已安装应用</div><div class="opt2" id="dex-scope">' +
+        scopeBtns + '</div>' +
+        '<button class="btn btn-primary dex-run-btn" id="dex-run-btn" type="button">开始优化已安装应用</button>' +
+        '<div id="dex-run-box"></div>' +
+        '<div class="dcard-note">按上方当前编译模式对已安装应用立即重新编译（dex2oat），完成后启动更快；' +
+        '耗时数分钟，建议插电并保持散热，期间可正常使用。</div></div>');
+      qsa('#dex-scope button').forEach(function (b) {
+        b.onclick = function () {
+          if (state.dexRunning) { toast('优化进行中，无法切换范围'); return; }
+          state.dexScope = b.getAttribute('data-scope');
+          qsa('#dex-scope button').forEach(function (x) { x.classList.toggle('is-on', x === b); });
+        };
+      });
       qsa('#dex-opt button').forEach(function (b) {
         b.onclick = function () {
-          ctl('dex set ' + b.getAttribute('data-dex'), true).then(function (r) {
-            if (/^OK/.test((r.out || '').trim())) {
+          if (state.dexRunning) { toast('优化进行中，无法切换编译模式'); return; }
+          ctl('dex set ' + b.getAttribute('data-dex'), true).then(function (r2) {
+            if (/^OK/.test((r2.out || '').trim())) {
+              cur = b.getAttribute('data-dex');
               qsa('#dex-opt button').forEach(function (x) { x.classList.remove('is-on'); });
               b.classList.add('is-on');
               toast('编译模式已切换');
             } else toast('切换失败');
           });
         };
+      });
+      var runBtn = $('dex-run-btn');
+      if (runBtn) runBtn.onclick = function () {
+        if (state.dexRunning) {
+          ctl('dex compile stop', true).then(function () { toast('正在停止，当前应用完成后退出'); });
+          return;
+        }
+        if (cur === 'verify') { toast('仅校验模式不会优化，请先切换到按热点/全量编译'); return; }
+        ctl('dex compile start ' + state.dexScope, true, 20000).then(function (r2) {
+          var out = (r2.out || '').trim();
+          if (out.indexOf('ERR:busy') >= 0) { toast('已有优化任务在运行'); state.dexRunning = true; startDexPoll(); return; }
+          if (out.indexOf('ERR:verify') >= 0) { toast('仅校验模式不会优化，请先切换编译模式'); return; }
+          if (/^OK/.test(out)) {
+            toast('已开始优化，可切到后台等待');
+            state.dexRunning = true;
+            renderDexRun({ RUNNING: '1', TOTAL: '0', DONE: '0', OK: '0', FAIL: '0', CURRENT: '', START: String(Math.floor(Date.now() / 1000)) });
+            startDexPoll();
+          } else toast('启动失败');
+        });
+      };
+      ctl('dex compile status').then(function (r3) {
+        var sm = kv(r3.out || '');
+        state.dexRunning = sm.RUNNING === '1';
+        renderDexRun(sm);
+        if (state.dexRunning) startDexPoll();
       });
     });
   }
