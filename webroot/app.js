@@ -230,6 +230,7 @@
     sceneSupport: true,  // Scene 配置只有 8 Elite 一套
     baaSupported: true,  // 本机是否部署了 BAA 抗老化服务
     boostOn: false,      // 极限充电加速（dtbo）当前是否已写入
+    boostInfo: null,     // 极限充电加速的机型/参数信息（status 返回）
     deviceLabel: ''
   };
 
@@ -631,15 +632,21 @@
     if (!btn || !sub) return;
     if ((m.SUPPORTED || '0') === '0') {
       state.boostOn = false;
+      state.boostInfo = null;
       btn.disabled = true;
       btn.textContent = '不支持';
       btn.classList.remove('is-on');
-      sub.textContent = '仅支持红米 K90（annibale），当前机型不可用';
+      sub.textContent = '仅支持小米/红米骁龙 SM8750/8850/8950/8975 机型，当前机型不可用';
       return;
     }
     var st = (m.STATE || 'none').trim();
     var locked = (m.LOCKED || '0') === '1';
     var pend = (m.PENDING || '0') === '1';
+    var name = (m.MODEL || '本机').trim();
+    var mx = (m.MX || '20500').trim();
+    var mi = (m.MI || '').trim();
+    var gen = (m.GEN || '0') === '1';
+    state.boostInfo = { name: name, mx: mx, mi: mi, gen: gen, soc: (m.SOC || '').trim() };
     var cur = (m.I && m.I !== '-')
       ? (m.I + 'mA / ' + (m.T && m.T !== '-' ? m.T + '℃' : '--') + ' / 关机 ' + (m.V || '--') + 'mV')
       : '';
@@ -673,7 +680,7 @@
       state.boostOn = false;
       btn.textContent = '开启';
       btn.classList.remove('is-on');
-      sub.textContent = '改写 dtbo 充电参数表（20500mA / 55℃ / 关机 2800mV）';
+      sub.textContent = '改写 dtbo 充电参数表（' + name + (gen ? ' · 通用模式' : '') + '：' + mx + 'mA / 55℃ / 关机 2800mV）';
     }
   }
 
@@ -685,15 +692,22 @@
   }
 
   function openChargeBoostConfirm() {
+    var bi = state.boostInfo || {};
+    var name = bi.name || '本机';
+    var mx = bi.mx || '20500';
+    var mi = bi.mi || '';
+    var gen = !!bi.gen;
+    var spec = '快充电流 ' + mx + 'mA' + (mi ? '（原厂约 ' + mi + 'mA）' : '') + '、断充温度 55℃、关机电压 2800mV';
     dangerConfirm({
       title: '极限充电加速（改写 dtbo 分区）',
-      body: '此功能融合 Xiaomi-charge-boost 的 dtbo 改写：把充电参数写入本机 dtbo 分区（快充电流 20500mA、断充温度 55℃、关机电压 2800mV），写入后需要重启才生效。',
+      body: '此功能融合 Xiaomi-charge-boost 的 dtbo 改写：把充电参数写入本机 dtbo 分区（' + spec + '），写入后需要重启才生效。当前机型：' + name + (gen ? '（未收录机型，通用逐项比对模式）' : '') + '。',
       list:
         '<li><b>直接改写 dtbo 分区</b>：属于系统级分区修改并重算 AVB 哈希；写入异常可能导致无法开机（bootloop），极端情况需线刷官方包救砖。</li>' +
-        '<li><b>超过原厂充电规格</b>：快充电流由 17600mA 提到 20500mA、断充温度由 48℃ 放到 55℃，机身与电池发热明显增加，长期使用会加速电池老化，存在过热风险。</li>' +
-        '<li><b>降低关机电压</b>：关机阈值由约 2850mV 降到 2800mV，电池放电更深，可能影响电池寿命。</li>' +
+        '<li><b>超过原厂充电规格</b>：快充电流提到 ' + mx + 'mA' + (mi ? '（原厂约 ' + mi + 'mA）' : '') + '、断充温度由 48℃ 放到 55℃，机身与电池发热明显增加，长期使用会加速电池老化，存在过热风险。</li>' +
+        '<li><b>降低关机电压</b>：关机阈值降到 2800mV（原厂约 2850~3050mV），电池放电更深，可能影响电池寿命。</li>' +
         '<li><b>系统更新会使修改失效</b>：OTA 或刷机覆盖 dtbo 后参数丢失，模块记录可能与分区不一致而提示异常。</li>' +
-        '<li><b>仅适配红米 K90（annibale）</b>，其它机型不会执行。</li>'
+        '<li><b>必须已解锁 Bootloader</b>：BL 锁定时本功能会直接拒绝执行（改写 dtbo 无法重算 vbmeta 签名，会导致无法开机）。</li>' +
+        '<li><b>仅适配小米/红米骁龙 SM8750/8850/8950/8975 机型</b>；未收录机型走通用逐项比对，只写与已收录原厂值吻合的项。</li>'
     }, function () {
       toast('正在写入 dtbo，请勿断电…');
       ctl('charge boost on', true, 60000).then(function (r) {

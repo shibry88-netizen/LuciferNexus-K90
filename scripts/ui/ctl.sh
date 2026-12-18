@@ -10,7 +10,7 @@
 #    charge fast on|off 亮屏快充（解除有线温控降档）
 #    charge gear <n>   厂商充电档位（越大越保守）
 #    charge probe      导出协议相关节点到 /data/adb/LuciferNexus/charge_probe.txt
-#    charge boost status|on|off  极限充电加速（改写 dtbo 分区：20500mA / 55°C / 2800mV）
+#    charge boost status|on|off  极限充电加速（改写 dtbo 分区，全米系骁龙机型自动适配）
 #    start | stop      启停线程调度引擎
 #    restart           重启引擎 + 温控守护
 #    feat-list         功能状态列表
@@ -649,10 +649,21 @@ charge_boost() {
     local op="${1:-status}"
     local bdir="$MODDIR/scripts/chargeboost"
     local ddir="$DATA_DIR/chargeboost/dtbo"
-    local sysout code supported=0
+    local sysout code supported=0 gen=1 mname="小米" mx=20500 mi=15500 soc="" brd="" pcr="" dcode=""
+    # 复用 Xiaomi-charge-boost 的机型识别：已适配机型用表内参数，其它米系骁龙机型走通用逐项比对
     sysout=$(sh "$bdir/sysinfo.sh" 2>/dev/null)
     code=$(printf '%s\n' "$sysout" | sed -n '2p')
-    [ "$code" = "annibale" ] && supported=1
+    if [ -f "$bdir/models.sh" ]; then
+        MCB_ROOT="$bdir"
+        . "$bdir/models.sh"
+        dcode=$(detect_code 2>/dev/null) || dcode="$code"
+        [ -n "$dcode" ] && code="$dcode"
+        model_load "$code" 2>/dev/null
+        if brd=$(brand_check "$code" 2>/dev/null) && pcr=$(platform_check "$SOC" 2>/dev/null); then
+            supported=1
+            mname="$MN"; mx="$MX"; mi="$MI"; gen="$GEN"; soc="$SOC"
+        fi
+    fi
     # Bootloader 锁定检测：锁定/强制 AVB 校验时禁止改写 dtbo（重算不了 vbmeta 签名，会无法开机）
     # 仅 verifiedbootstate=orange 或 flash.locked=0 视为已解锁；缺省按锁定处理
     local locked=1 vbstate
@@ -663,6 +674,11 @@ charge_boost() {
         status)
             echo "SUPPORTED:${supported}"
             echo "CODE:${code:-unknown}"
+            echo "MODEL:${mname}"
+            echo "SOC:${soc}"
+            echo "GEN:${gen}"
+            echo "MI:${mi}"
+            echo "MX:${mx}"
             echo "LOCKED:${locked}"
             echo "VBSTATE:${vbstate:-unknown}"
             if [ "$supported" != 1 ]; then
@@ -686,19 +702,19 @@ charge_boost() {
             echo "PENDING:${pend}"
             ;;
         on)
-            [ "$supported" = "1" ] || { echo "ERR:仅支持红米 K90（当前 ${code:-未知机型}）"; return 1; }
+            [ "$supported" = "1" ] || { echo "ERR:仅支持小米/红米骁龙 SM8750/8850/8950/8975 机型（当前 ${code:-未知机型}）"; return 1; }
             if [ "$locked" = "1" ]; then
                 log charge ERROR "极限充电加速（dtbo）已拒绝：Bootloader 已锁定（verifiedbootstate=${vbstate:-unknown}）"
                 echo "ERR:Bootloader 已锁定（${vbstate:-unknown}），改写 dtbo 会导致无法开机，已拒绝；请先解锁 BL"
                 return 1
             fi
             mkdir -p "$ddir" 2>/dev/null
-            chmod 0755 "$bdir/dtbo/dtbopatch" "$bdir/dtbo/dtbopatch.bin" "$bdir/dtbo/dtbomulti" 2>/dev/null
+            chmod 0755 "$bdir/dtbo/dtbopatch" "$bdir/dtbo/dtbopatch.bin" "$bdir/dtbo/dtbomulti" "$bdir/dtbo/dtbofv" "$bdir/dtbo/dtbofv.bin" 2>/dev/null
             local out rc err
-            out=$(DTBO_D="$ddir" PROTO_F="$DATA_DIR/chargeboost/proto" sh "$bdir/dtbo/apply.sh" 20500 2800 55 - 2>&1)
+            out=$(DTBO_D="$ddir" PROTO_F="$DATA_DIR/chargeboost/proto" sh "$bdir/dtbo/apply.sh" "$mx" 2800 55 - 2>&1)
             rc=$?
             if [ "$rc" = "0" ] && ! printf '%s\n' "$out" | grep -q '^! '; then
-                log charge WARN "极限充电加速（dtbo）已写入：20500mA / 55°C / 2800mV，重启生效"
+                log charge WARN "极限充电加速（dtbo）已写入：${mname} ${mx}mA / 55°C / 2800mV（通用模式=${gen}），重启生效"
                 echo "OK:boost-on"
             else
                 err=$(printf '%s\n' "$out" | grep '^! ' | tail -n1 | sed 's/^! //')
@@ -709,9 +725,9 @@ charge_boost() {
             fi
             ;;
         off)
-            [ "$supported" = "1" ] || { echo "ERR:仅支持红米 K90（当前 ${code:-未知机型}）"; return 1; }
+            [ "$supported" = "1" ] || { echo "ERR:仅支持小米/红米骁龙 SM8750/8850/8950/8975 机型（当前 ${code:-未知机型}）"; return 1; }
             [ -d "$ddir" ] || { echo "ERR:没有可还原的 dtbo 备份"; return 1; }
-            chmod 0755 "$bdir/dtbo/dtbopatch" "$bdir/dtbo/dtbopatch.bin" "$bdir/dtbo/dtbomulti" 2>/dev/null
+            chmod 0755 "$bdir/dtbo/dtbopatch" "$bdir/dtbo/dtbopatch.bin" "$bdir/dtbo/dtbomulti" "$bdir/dtbo/dtbofv" "$bdir/dtbo/dtbofv.bin" 2>/dev/null
             local out rc err
             out=$(DTBO_D="$ddir" PROTO_F="$DATA_DIR/chargeboost/proto" sh "$bdir/dtbo/apply.sh" restore 2>&1)
             rc=$?
