@@ -1,0 +1,31 @@
+#!/system/bin/sh
+# dtbopatch 多 entry 包装（v8.7.0）：6.12 起小米 dtbo 常有多个内容相同的 entry（不同 SoC 版本），
+# 原版 dtbopatch 遇到同名节点会报 ambiguous。这里逐个 entry 处理：屏蔽其它 entry 的节点名 → 打补丁 → 还原，
+# 全部处理完重算 AVB 哈希。单 entry 镜像直接走原版，行为与旧版完全一致。
+H=${0%/*}; B=$H/dtbopatch.bin; M=$H/dtbomulti; chmod 755 $B $M 2>/dev/null
+n=$($M count "$1" 2>/dev/null)
+case "$n" in ""|*[!0-9]*|0|1) exec $B "$@";; esac
+IN=$1; RU=$2; OUT=$3; FO=$4
+W=/dev/mcbm.$$; { mkdir -p $W 2>/dev/null && touch $W/.w 2>/dev/null; } || { W=${TMPDIR:-/data/local/tmp}/mcbm.$$; mkdir -p $W || exit 1; }
+trap 'rm -rf $W' EXIT
+cp "$IN" $W/cur.img || exit 1
+if [ "$OUT" = - ]; then   # 试跑：各 entry 内容相同，只看第一个
+  $M mask $W/cur.img 0 || { echo "ERROR: dtbomulti mask failed"; exit 1; }
+  $B $W/cur.img "$RU" - $FO; exit $?
+fi
+any=0; k=0
+while [ $k -lt $n ]; do
+  $M mask $W/cur.img $k || { echo "ERROR: dtbomulti mask failed"; exit 1; }
+  $B $W/cur.img "$RU" $W/nx.img $FO > $W/log$k 2>&1; rc=$?
+  case $rc in
+    0) $M mask $W/nx.img $k || exit 1; mv -f $W/nx.img $W/cur.img; any=1;;
+    2) $M mask $W/cur.img $k || exit 1; rm -f $W/nx.img;;
+    *) cat $W/log$k; [ $k -gt 0 ] && echo "ERROR: entry $k 与 entry 0 结果不同（rc=$rc）"; exit $rc;;
+  esac
+  k=$((k+1))
+done
+cat $W/log0
+[ $any = 1 ] || exit 2
+$M avb $W/cur.img || { echo "ERROR: AVB 哈希重算失败"; exit 1; }
+cp -f $W/cur.img "$OUT" || exit 1
+exit 0

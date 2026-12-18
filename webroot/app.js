@@ -229,6 +229,7 @@
     deepSupport: true,
     sceneSupport: true,  // Scene 配置只有 8 Elite 一套
     baaSupported: true,  // 本机是否部署了 BAA 抗老化服务
+    boostOn: false,      // 极限充电加速（dtbo）当前是否已写入
     deviceLabel: ''
   };
 
@@ -566,6 +567,8 @@
 
       var sw = $('bypass-switch');
       if (sw && !sw.dataset.busy) sw.checked = (m.BP || '0').trim() === '1';
+
+      refreshChargeBoost();
     });
   }
 
@@ -618,6 +621,90 @@
       }
       var mf = out.match(/FILE=(.+)/);
       toast(out ? (mf ? '已导出：' + mf[1] : '节点已导出') : '未读取到节点');
+    });
+  }
+
+  /* ─────────── 极限充电加速（dtbo，危险功能）─────────── */
+  function renderChargeBoost(m) {
+    var btn = $('chg-boost-btn');
+    var sub = $('chg-boost-state');
+    if (!btn || !sub) return;
+    if ((m.SUPPORTED || '0') === '0') {
+      state.boostOn = false;
+      btn.disabled = true;
+      btn.textContent = '不支持';
+      btn.classList.remove('is-on');
+      sub.textContent = '仅支持红米 K90（annibale），当前机型不可用';
+      return;
+    }
+    var st = (m.STATE || 'none').trim();
+    var pend = (m.PENDING || '0') === '1';
+    var cur = (m.I && m.I !== '-')
+      ? (m.I + 'mA / ' + (m.T && m.T !== '-' ? m.T + '℃' : '--') + ' / 关机 ' + (m.V || '--') + 'mV')
+      : '';
+    btn.disabled = false;
+    if (st === 'mod') {
+      state.boostOn = true;
+      btn.textContent = '还原';
+      btn.classList.add('is-on');
+      sub.textContent = pend
+        ? ('已写入 dtbo' + (cur ? '（' + cur + '）' : '') + '，重启后生效')
+        : ('已生效' + (cur ? '：' + cur : ''));
+    } else if (st === 'changed') {
+      state.boostOn = false;
+      btn.textContent = '开启';
+      btn.classList.remove('is-on');
+      sub.textContent = '检测到 dtbo 已被系统更新或其它工具还原，可重新写入';
+    } else if (st === 'stock' && pend) {
+      state.boostOn = false;
+      btn.textContent = '开启';
+      btn.classList.remove('is-on');
+      sub.textContent = '已还原原厂 dtbo，重启后生效';
+    } else {
+      state.boostOn = false;
+      btn.textContent = '开启';
+      btn.classList.remove('is-on');
+      sub.textContent = '改写 dtbo 充电参数表（20500mA / 55℃ / 关机 2800mV）';
+    }
+  }
+
+  function refreshChargeBoost() {
+    if (!$('chg-boost-btn')) return Promise.resolve();
+    return ctl('charge boost status').then(function (r) {
+      if (r.out) renderChargeBoost(kv(r.out));
+    });
+  }
+
+  function openChargeBoostConfirm() {
+    dangerConfirm({
+      title: '极限充电加速（改写 dtbo 分区）',
+      body: '此功能融合 Xiaomi-charge-boost 的 dtbo 改写：把充电参数写入本机 dtbo 分区（快充电流 20500mA、断充温度 55℃、关机电压 2800mV），写入后需要重启才生效。',
+      list:
+        '<li><b>直接改写 dtbo 分区</b>：属于系统级分区修改并重算 AVB 哈希；写入异常可能导致无法开机（bootloop），极端情况需线刷官方包救砖。</li>' +
+        '<li><b>超过原厂充电规格</b>：快充电流由 17600mA 提到 20500mA、断充温度由 48℃ 放到 55℃，机身与电池发热明显增加，长期使用会加速电池老化，存在过热风险。</li>' +
+        '<li><b>降低关机电压</b>：关机阈值由约 2850mV 降到 2800mV，电池放电更深，可能影响电池寿命。</li>' +
+        '<li><b>系统更新会使修改失效</b>：OTA 或刷机覆盖 dtbo 后参数丢失，模块记录可能与分区不一致而提示异常。</li>' +
+        '<li><b>仅适配红米 K90（annibale）</b>，其它机型不会执行。</li>'
+    }, function () {
+      toast('正在写入 dtbo，请勿断电…');
+      ctl('charge boost on', true, 60000).then(function (r) {
+        var out = (r.out || '').trim();
+        if (/^OK/.test(out)) toast('已写入 dtbo，重启后生效');
+        else toast('开启失败：' + (out.replace(/^ERR:/, '') || '未知错误'));
+        refreshChargeBoost();
+        setTimeout(refreshPower, 500);
+      });
+    });
+  }
+
+  function restoreChargeBoost() {
+    toast('正在还原原厂 dtbo…');
+    ctl('charge boost off', true, 60000).then(function (r) {
+      var out = (r.out || '').trim();
+      if (/^OK/.test(out)) toast('已还原原厂 dtbo，重启后生效');
+      else toast('还原失败：' + (out.replace(/^ERR:/, '') || '未知错误'));
+      refreshChargeBoost();
+      setTimeout(refreshPower, 500);
     });
   }
 
@@ -2396,6 +2483,12 @@
 
     var pb = $('chg-probe-btn');
     if (pb) pb.addEventListener('click', probeCharge);
+
+    var cbb = $('chg-boost-btn');
+    if (cbb) cbb.addEventListener('click', function () {
+      if (state.boostOn) restoreChargeBoost();
+      else openChargeBoostConfirm();
+    });
 
     var logTabs = $('log-tabs');
     if (logTabs) logTabs.addEventListener('click', function (e) {

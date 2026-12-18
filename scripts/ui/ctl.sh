@@ -10,6 +10,7 @@
 #    charge fast on|off 亮屏快充（解除有线温控降档）
 #    charge gear <n>   厂商充电档位（越大越保守）
 #    charge probe      导出协议相关节点到 /data/adb/LuciferNexus/charge_probe.txt
+#    charge boost status|on|off  极限充电加速（改写 dtbo 分区：20500mA / 55°C / 2800mV）
 #    start | stop      启停线程调度引擎
 #    restart           重启引擎 + 温控守护
 #    feat-list         功能状态列表
@@ -632,8 +633,89 @@ do_charge() {
             echo "PROTO=$(chg_proto)"
             echo "FILE=$out"
             ;;
+        boost)
+            charge_boost "${3:-status}"
+            ;;
         *)
-            echo "ERR:usage charge status|fast on|off|gear <n>|probe"
+            echo "ERR:usage charge status|fast on|off|gear <n>|probe|boost status|on|off"
+            ;;
+    esac
+}
+
+# ── 极限充电加速（融合 Xiaomi-charge-boost 的 dtbo 改写）─────────
+# 仅适配红米 K90（annibale）；直接改写 dtbo 分区并重算 AVB，重启生效。
+# 数据与备份放在 $DATA_DIR/chargeboost/，不污染原模块目录与 Xiaomi-charge-boost。
+charge_boost() {
+    local op="${1:-status}"
+    local bdir="$MODDIR/scripts/chargeboost"
+    local ddir="$DATA_DIR/chargeboost/dtbo"
+    local sysout code supported=0
+    sysout=$(sh "$bdir/sysinfo.sh" 2>/dev/null)
+    code=$(printf '%s\n' "$sysout" | sed -n '2p')
+    [ "$code" = "annibale" ] && supported=1
+    case "$op" in
+        status)
+            echo "SUPPORTED:${supported}"
+            echo "CODE:${code:-unknown}"
+            if [ "$supported" != 1 ]; then
+                echo "STATE:none"
+                return 0
+            fi
+            local S st I=- V=- T=- pend=0 wt bt
+            S=$(getprop ro.boot.slot_suffix 2>/dev/null)
+            st=$(cat "$ddir/state$S" 2>/dev/null)
+            [ -n "$st" ] || st=none
+            if [ -f "$ddir/conf$S" ]; then read -r I V T _ < "$ddir/conf$S"; fi
+            if [ -f "$ddir/written$S" ]; then
+                wt=$(stat -c %Y "$ddir/written$S" 2>/dev/null || echo 0)
+                bt=$(( $(date +%s 2>/dev/null || echo 0) - $(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0) ))
+                [ "$wt" -gt "$bt" ] && pend=1
+            fi
+            echo "STATE:${st}"
+            echo "I:${I:--}"
+            echo "V:${V:--}"
+            echo "T:${T:--}"
+            echo "PENDING:${pend}"
+            ;;
+        on)
+            [ "$supported" = "1" ] || { echo "ERR:仅支持红米 K90（当前 ${code:-未知机型}）"; return 1; }
+            mkdir -p "$ddir" 2>/dev/null
+            chmod 0755 "$bdir/dtbo/dtbopatch" "$bdir/dtbo/dtbopatch.bin" "$bdir/dtbo/dtbomulti" 2>/dev/null
+            local out rc err
+            out=$(DTBO_D="$ddir" PROTO_F="$DATA_DIR/chargeboost/proto" sh "$bdir/dtbo/apply.sh" 20500 2800 55 - 2>&1)
+            rc=$?
+            if [ "$rc" = "0" ] && ! printf '%s\n' "$out" | grep -q '^! '; then
+                log charge WARN "极限充电加速（dtbo）已写入：20500mA / 55°C / 2800mV，重启生效"
+                echo "OK:boost-on"
+            else
+                err=$(printf '%s\n' "$out" | grep '^! ' | tail -n1 | sed 's/^! //')
+                [ -n "$err" ] || err="写入失败 rc=$rc"
+                log charge ERROR "极限充电加速（dtbo）开启失败：$err"
+                echo "ERR:$err"
+                return 1
+            fi
+            ;;
+        off)
+            [ "$supported" = "1" ] || { echo "ERR:仅支持红米 K90（当前 ${code:-未知机型}）"; return 1; }
+            [ -d "$ddir" ] || { echo "ERR:没有可还原的 dtbo 备份"; return 1; }
+            chmod 0755 "$bdir/dtbo/dtbopatch" "$bdir/dtbo/dtbopatch.bin" "$bdir/dtbo/dtbomulti" 2>/dev/null
+            local out rc err
+            out=$(DTBO_D="$ddir" PROTO_F="$DATA_DIR/chargeboost/proto" sh "$bdir/dtbo/apply.sh" restore 2>&1)
+            rc=$?
+            if [ "$rc" = "0" ] && ! printf '%s\n' "$out" | grep -q '^! '; then
+                log charge WARN "极限充电加速（dtbo）已还原原厂 dtbo，重启生效"
+                echo "OK:boost-off"
+            else
+                err=$(printf '%s\n' "$out" | grep '^! ' | tail -n1 | sed 's/^! //')
+                [ -n "$err" ] || err="还原失败 rc=$rc"
+                log charge ERROR "极限充电加速（dtbo）还原失败：$err"
+                echo "ERR:$err"
+                return 1
+            fi
+            ;;
+        *)
+            echo "ERR:usage charge boost status|on|off"
+            return 1
             ;;
     esac
 }

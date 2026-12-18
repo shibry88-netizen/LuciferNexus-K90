@@ -653,6 +653,34 @@ h1, h2, p { margin: 0; }
 .row-item:last-child { border-bottom: 0; }
 
 .row-main { flex: 1; min-width: 0; }
+.danger-tag {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 2px 5px;
+  border-radius: 4px;
+  font: 700 9px/1 var(--font-mono);
+  letter-spacing: .06em;
+  color: var(--danger);
+  background: var(--danger-dim);
+  border: 1px solid rgba(255, 92, 92, .3);
+  vertical-align: 1px;
+}
+.row-btn {
+  flex: none;
+  height: 34px;
+  padding: 0 14px;
+  border-radius: 10px;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text-2);
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
+.row-btn.is-on {
+  color: var(--danger);
+  background: var(--danger-dim);
+  border-color: rgba(255, 92, 92, .35);
+}
 .row-title {
   font-size: 14px;
   font-weight: 600;
