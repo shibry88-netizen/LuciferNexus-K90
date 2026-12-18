@@ -1,0 +1,69 @@
+name: Build & Upload Module Zip
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要打包的标签（如 v6.0.0；留空则按 module.prop 版本）'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Resolve version
+        id: ver
+        run: |
+          set -e
+          VER=$(grep '^version=' module.prop | cut -d= -f2)
+          VER=${VER#v}
+          if [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          elif [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="v${VER}"
+          fi
+          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ "$TAG" != "v${VER}" ]; then
+            echo "::error::标签 $TAG 与 module.prop 版本 v$VER 不一致"
+            exit 1
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "zip=LuciferNexus_v${VER}_K90.zip" >> "$GITHUB_OUTPUT"
+
+      - name: Build zip
+        run: |
+          set -e
+          OUT="$RUNNER_TEMP/${{ steps.ver.outputs.zip }}"
+          zip -r -q "$OUT" . \
+            -x ".git/*" ".github/*" "tests/*" "log/*" "dist/*" \
+               "*.bak" "__pycache__/*" "*.pyc" ".DS_Store"
+          mkdir -p log && zip -q "$OUT" log/
+          unzip -l "$OUT" | grep -E "module\.prop|customize\.sh|scripts/chargeboost/dtbo/apply\.sh|webroot/index\.html"
+          ls -lh "$OUT"
+          echo "OUT=$OUT" >> "$GITHUB_ENV"
+
+      - name: Upload to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          TAG="${{ steps.ver.outputs.tag }}"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "$TAG" --notes "$TAG"
+          fi
+          gh release upload "$TAG" "$OUT" --clobber
