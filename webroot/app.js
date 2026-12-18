@@ -638,10 +638,19 @@
       return;
     }
     var st = (m.STATE || 'none').trim();
+    var locked = (m.LOCKED || '0') === '1';
     var pend = (m.PENDING || '0') === '1';
     var cur = (m.I && m.I !== '-')
       ? (m.I + 'mA / ' + (m.T && m.T !== '-' ? m.T + '℃' : '--') + ' / 关机 ' + (m.V || '--') + 'mV')
       : '';
+    if (locked && st !== 'mod') {
+      state.boostOn = false;
+      btn.disabled = true;
+      btn.textContent = '已锁定';
+      btn.classList.remove('is-on');
+      sub.textContent = 'Bootloader 已锁定，改写 dtbo 会导致无法开机，已禁用（需先解锁 BL）';
+      return;
+    }
     btn.disabled = false;
     if (st === 'mod') {
       state.boostOn = true;

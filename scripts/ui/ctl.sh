@@ -653,10 +653,18 @@ charge_boost() {
     sysout=$(sh "$bdir/sysinfo.sh" 2>/dev/null)
     code=$(printf '%s\n' "$sysout" | sed -n '2p')
     [ "$code" = "annibale" ] && supported=1
+    # Bootloader 锁定检测：锁定/强制 AVB 校验时禁止改写 dtbo（重算不了 vbmeta 签名，会无法开机）
+    # 仅 verifiedbootstate=orange 或 flash.locked=0 视为已解锁；缺省按锁定处理
+    local locked=1 vbstate
+    vbstate=$(getprop ro.boot.verifiedbootstate 2>/dev/null)
+    [ "$(getprop ro.boot.flash.locked 2>/dev/null)" = "0" ] && locked=0
+    [ "$vbstate" = "orange" ] && locked=0
     case "$op" in
         status)
             echo "SUPPORTED:${supported}"
             echo "CODE:${code:-unknown}"
+            echo "LOCKED:${locked}"
+            echo "VBSTATE:${vbstate:-unknown}"
             if [ "$supported" != 1 ]; then
                 echo "STATE:none"
                 return 0
@@ -679,6 +687,11 @@ charge_boost() {
             ;;
         on)
             [ "$supported" = "1" ] || { echo "ERR:仅支持红米 K90（当前 ${code:-未知机型}）"; return 1; }
+            if [ "$locked" = "1" ]; then
+                log charge ERROR "极限充电加速（dtbo）已拒绝：Bootloader 已锁定（verifiedbootstate=${vbstate:-unknown}）"
+                echo "ERR:Bootloader 已锁定（${vbstate:-unknown}），改写 dtbo 会导致无法开机，已拒绝；请先解锁 BL"
+                return 1
+            fi
             mkdir -p "$ddir" 2>/dev/null
             chmod 0755 "$bdir/dtbo/dtbopatch" "$bdir/dtbo/dtbopatch.bin" "$bdir/dtbo/dtbomulti" 2>/dev/null
             local out rc err
