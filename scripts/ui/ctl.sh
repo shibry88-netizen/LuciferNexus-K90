@@ -645,6 +645,30 @@ do_charge() {
 # ── 极限充电加速（融合 Xiaomi-charge-boost 的 dtbo 改写）─────────
 # 仅适配红米 K90（annibale）；直接改写 dtbo 分区并重算 AVB，重启生效。
 # 数据与备份放在 $DATA_DIR/chargeboost/，不污染原模块目录与 Xiaomi-charge-boost。
+# Bootloader 解锁检测：优先读内核启动参数/bootconfig（隐藏 BL 的模块如 TrickyStore
+# 只会 resetprop 改系统属性，改不到这里）；读不到再回退系统属性。返回 0=已解锁。
+bl_unlocked() {
+    local raw vbs fl
+    raw=$(cat "${BL_CMDLINE:-/proc/cmdline}" 2>/dev/null; cat "${BL_BOOTCONFIG:-/proc/bootconfig}" 2>/dev/null)
+    vbs=$(printf '%s\n' "$raw" | sed -n 's/.*verifiedbootstate[= ]*"\?\([a-z]*\)"\?.*/\1/p' | head -1)
+    fl=$(printf '%s\n' "$raw" | sed -n 's/.*flash\.locked[= ]*"\?\([0-9]*\)"\?.*/\1/p' | head -1)
+    [ "$vbs" = "orange" ] && return 0
+    [ "$fl" = "0" ] && return 0
+    [ "$(getprop ro.boot.verifiedbootstate 2>/dev/null)" = "orange" ] && return 0
+    [ "$(getprop ro.boot.flash.locked 2>/dev/null)" = "0" ] && return 0
+    [ "$(getprop ro.boot.vbmeta.device_state 2>/dev/null)" = "unlocked" ] && return 0
+    return 1
+}
+
+# 展示用的 verifiedbootstate：启动参数优先，系统属性兜底
+bl_vbstate() {
+    local raw st
+    raw=$(cat "${BL_CMDLINE:-/proc/cmdline}" 2>/dev/null; cat "${BL_BOOTCONFIG:-/proc/bootconfig}" 2>/dev/null)
+    st=$(printf '%s\n' "$raw" | sed -n 's/.*verifiedbootstate[= ]*"\?\([a-z]*\)"\?.*/\1/p' | head -1)
+    [ -n "$st" ] || st=$(getprop ro.boot.verifiedbootstate 2>/dev/null)
+    echo "${st:-unknown}"
+}
+
 charge_boost() {
     local op="${1:-status}"
     local bdir="$MODDIR/scripts/chargeboost"
@@ -665,11 +689,17 @@ charge_boost() {
         fi
     fi
     # Bootloader 锁定检测：锁定/强制 AVB 校验时禁止改写 dtbo（重算不了 vbmeta 签名，会无法开机）
-    # 仅 verifiedbootstate=orange 或 flash.locked=0 视为已解锁；缺省按锁定处理
+    # 仅确认已解锁才放行；缺省按锁定处理
     local locked=1 vbstate
-    vbstate=$(getprop ro.boot.verifiedbootstate 2>/dev/null)
-    [ "$(getprop ro.boot.flash.locked 2>/dev/null)" = "0" ] && locked=0
-    [ "$vbstate" = "orange" ] && locked=0
+    vbstate=$(bl_vbstate)
+    if bl_unlocked; then
+        locked=0
+    fi
+    # 兜底：本模块曾成功改写 dtbo 并正常启动（存在写入记录），说明 BL 必然已解锁；
+    # 避免隐藏 BL 的模块把属性伪装成 green/locked=1 时被误判
+    if [ "$locked" = "1" ] && ls "$ddir"/written* >/dev/null 2>&1; then
+        locked=0
+    fi
     case "$op" in
         status)
             echo "SUPPORTED:${supported}"

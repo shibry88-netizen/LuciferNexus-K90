@@ -652,7 +652,7 @@
     var cur = (m.I && m.I !== '-')
       ? (m.I + 'mA / ' + (m.T && m.T !== '-' ? m.T + '℃' : '--') + ' / 关机 ' + (m.V || '--') + 'mV')
       : '';
-    if (locked && st !== 'mod') {
+    if (locked && st !== 'mod' && !(st === 'stock' && pend)) {
       state.boostOn = false;
       btn.disabled = true;
       btn.textContent = '已锁定';
